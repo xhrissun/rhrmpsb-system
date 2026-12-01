@@ -25,11 +25,14 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
           cache: 'npm'
           
       - name: Install dependencies
-        run: npm install
+        # --ignore-scripts: onnxruntime-node's postinstall tries to download a
+        # CUDA binary from GitHub that now returns 404. It's only needed for
+        # Node-side inference; the browser build uses onnxruntime-web, so skipping it is safe.
+        run: npm install --ignore-scripts
         
       - name: Build
         # VITE_DOC_PROXY_BASE points the app at the Cloudflare Worker that
