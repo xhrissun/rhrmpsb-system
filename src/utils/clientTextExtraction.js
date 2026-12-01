@@ -206,7 +206,7 @@ const MIN_PAGE_TEXT_CHARS = 200;
 
 // Page-by-page: use the text layer where there is one and OCR only the pages
 // that need it. Handles PDFs that mix typed and scanned pages.
-async function extractPdfPageByPage(arrayBuffer, { maxOcrPages, onPage }) {
+async function extractPdfPageByPage(arrayBuffer, { maxOcrPages, onPage, rasterScale = RASTER_SCALE }) {
   const pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise;
   try {
     const out = [];
@@ -227,7 +227,7 @@ async function extractPdfPageByPage(arrayBuffer, { maxOcrPages, onPage }) {
             ocrPages++;
             // eslint-disable-next-line no-await-in-loop
             const worker = await getOcrWorker();
-            const viewport = page.getViewport({ scale: RASTER_SCALE });
+            const viewport = page.getViewport({ scale: rasterScale });
             const canvas = document.createElement('canvas');
             canvas.width = Math.ceil(viewport.width);
             canvas.height = Math.ceil(viewport.height);
@@ -345,11 +345,28 @@ function stripDropdownNoiseCells(cells) {
   return out;
 }
 
+// Dates must read as dates (not serial numbers), but other numbers must NOT use
+// the cell's display format: that rounds an IPCR rating such as 4.875 to 4.88.
+function keepDatesReadableAndNumbersExact(XLSX, sheet) {
+  for (const address of Object.keys(sheet)) {
+    const cell = sheet[address];
+    if (address.startsWith('!') || cell?.t !== 'n' || !cell.z || !XLSX.SSF.is_date(cell.z)) continue;
+    const d = XLSX.SSF.parse_date_code(cell.v);
+    if (!d) continue;
+    cell.t = 's';
+    cell.v = `${String(d.m).padStart(2, '0')}/${String(d.d).padStart(2, '0')}/${d.y}`;
+  }
+  for (const cell of Object.values(sheet)) {
+    // toFixed(10) only strips binary floating-point noise.
+    if (cell?.t === 'n') cell.v = Number(cell.v.toFixed(10));
+  }
+}
+
 async function extractFromXlsx(arrayBuffer, { formattedValues = false } = {}) {
   const XLSX = await import('xlsx');
   let workbook;
   try {
-    workbook = XLSX.read(arrayBuffer, { type: 'array' });
+    workbook = XLSX.read(arrayBuffer, { type: 'array', cellNF: formattedValues });
   } catch (err) {
     // The server (server/lib/googleDrive.js) already validates ZIP
     // structural integrity before this ever reaches the browser, so this
@@ -365,7 +382,9 @@ async function extractFromXlsx(arrayBuffer, { formattedValues = false } = {}) {
     );
   }
   const sheetTexts = workbook.SheetNames.map(name => {
-    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, blankrows: false, defval: '', raw: !formattedValues, ...(formattedValues ? { dateNF: 'mm/dd/yyyy' } : {}) });
+    const sheet = workbook.Sheets[name];
+    if (formattedValues) keepDatesReadableAndNumbersExact(XLSX, sheet);
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false, defval: '' });
     const lines = rows
       .map(row => row.map(cell => String(cell ?? '').trim()).filter(Boolean))
       .map(stripDropdownNoiseCells)
@@ -419,7 +438,7 @@ async function extractTextClientSideRaw(arrayBuffer, mimeType, fileName = '', op
   try {
     if (mimeType === 'application/pdf' || lowerName.endsWith('.pdf')) {
       if (options.pageByPage) {
-        const r = await extractPdfPageByPage(arrayBuffer, { maxOcrPages: options.maxOcrPages || MAX_RASTERIZE_PAGES, onPage: options.onPage });
+        const r = await extractPdfPageByPage(arrayBuffer, { maxOcrPages: options.maxOcrPages || MAX_RASTERIZE_PAGES, onPage: options.onPage, rasterScale: options.rasterScale });
         return {
           text: r.text,
           method: r.ocrPages ? (r.ocrPages === r.pages ? 'pdf-rasterized-ocr' : 'pdf-text+ocr') : 'pdf-text-layer',

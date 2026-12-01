@@ -30,9 +30,15 @@ CHANGED  src/components/SecretariatView.jsx   button + <CesToolPanel/> mount
 - Only the CES sheet is changed. The CER sheet is untouched.
 ## Encoding rules (src/utils/cesRules.js)
 - Text is written in UPPERCASE.
-- Status is PERMANENT, CASUAL, CONTRACTUAL or PRIVATE. Job Order / COS / non-government = PRIVATE.
-  Other government appointment types (temporary, co-terminous, etc.) show PRIVATE with a review note.
+- Status is PERMANENT, CASUAL, CONTRACTUAL, TEMPORARY, COTERMINOUS or PRIVATE. Government employment is
+  recognised from the place of work (DENR/PENRO/CENRO and other agencies, LGUs, SUCs). PRIVATE is for
+  non-government employers and for Job Order / COS / consultant / volunteer / intern engagements.
+  A government office is never PRIVATE just because the Gov't Service column reads "N" (flagged instead).
   Government work with no detectable status stays blank for the reviewer.
 - Eligibility uses standard names (CS PROFESSIONAL, CS SUB-PROFESSIONAL, FORESTER, AGRICULTURIST, ...).
-- IPCR is applied only when an ongoing work-experience row is PERMANENT. The latest Final Average Rating
-  is ticked by default and written with all its decimals (no rounding).
+- IPCR is applied only when an ongoing work-experience row is PERMANENT or CASUAL. The latest Final Average
+  Rating is ticked by default and written with all its decimals (no rounding).
+- IPCR: the code locates the value beside "Final Average Rating". A rating is pre-ticked only when the AI's
+  latest rating matches it; otherwise nothing is applied and the reviewer is asked to check the IPCR.
+- Trainings listed in the PDS without a confirmed certificate raise warnings (per row, per candidate and
+  before download). They are not unticked automatically.

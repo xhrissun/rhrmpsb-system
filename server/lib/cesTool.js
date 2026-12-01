@@ -135,8 +135,16 @@ export function registerCesRoutes(router, deps) {
 
       const dbCandidates = parsed.meta.itemNumber
         ? await Candidate.find({ itemNumber: parsed.meta.itemNumber, isArchived: { $ne: true } })
-            .select(['fullName', 'itemNumber', ...CES_DOC_FIELDS.map(d => d.key)].join(' ')).lean()
+            .select(['fullName', 'itemNumber', 'publicationRangeId', ...CES_DOC_FIELDS.map(d => d.key)].join(' ')).lean()
         : [];
+
+      // Position / item / assignment shown while analyzing and reviewing. Item
+      // numbers repeat across publication ranges, so prefer the candidates' one.
+      const rangeId = dbCandidates[0]?.publicationRangeId;
+      const vacancy = parsed.meta.itemNumber
+        ? (rangeId && await Vacancy.findOne({ itemNumber: parsed.meta.itemNumber, publicationRangeId: rangeId }).lean())
+          || await Vacancy.findOne({ itemNumber: parsed.meta.itemNumber, isArchived: { $ne: true } }).lean()
+        : null;
 
       const docFlags = (c) => Object.fromEntries(CES_DOC_FIELDS.map(d => [d.key, !!c[d.key]]));
       // Source links so the reviewer can open the same file the tool reads.
@@ -155,6 +163,7 @@ export function registerCesRoutes(router, deps) {
 
       res.json({
         meta: parsed.meta,
+        vacancy: vacancy ? { position: vacancy.position, itemNumber: vacancy.itemNumber, assignment: vacancy.assignment, salaryGrade: vacancy.salaryGrade } : null,
         candidates,
         dbCandidates: dbList,
         docFields: CES_DOC_FIELDS,

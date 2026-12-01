@@ -59,7 +59,7 @@ export const CES_RESPONSE_SCHEMA = {
           from: { type: 'STRING', description: DATE_DESC },
           to: { type: 'STRING', description: DATE_DESC + ' Empty if the position is ongoing ("present").' },
           isOngoing: { type: 'BOOLEAN', description: 'true if the document says "present"/"to date"/has no end date for the current job.' },
-          isGovernment: { type: 'BOOLEAN', description: 'true if the employer is a Philippine government office.' },
+          isGovernment: { type: 'BOOLEAN', description: 'true if the EMPLOYER is a Philippine government agency, whatever the appointment status: national agencies and their offices (e.g. DENR, PENRO, CENRO, EMB, MGB), LGUs, state universities and colleges, government corporations. Judge by the place of work.' },
           ...ITEM_PROPS
         },
         required: ['position', 'office', 'status', 'from', 'to', 'isOngoing', 'govService', 'isGovernment', 'evidence', 'issue']
@@ -90,15 +90,16 @@ export const CES_RESPONSE_SCHEMA = {
           hoursEstimated: { type: 'BOOLEAN', description: 'true ONLY if hours were not stated and you estimated (weekdays x 8, events of 10 calendar days or fewer, in-person/synchronous only). Otherwise false.' },
           role: { type: 'STRING', enum: ['participant', 'speaker_or_facilitator', 'unclear'], description: 'speaker_or_facilitator if the candidate delivered/resource-personed the session rather than attended it.' },
           kind: { type: 'STRING', enum: ['training', 'orientation', 'conference', 'self_paced_online', 'other'], description: 'Classify the event. "orientation" = informational orientation/briefing; "conference" = conference/convention/summit; "self_paced_online" = MOOC/e-learning/asynchronous.' },
-          source: { type: 'STRING', enum: ['pds', 'certificate', 'both'] },
+          source: { type: 'STRING', enum: ['pds', 'certificate', 'both'], description: '"both" ONLY if you can actually see a certificate for this event in the Certificates document AND it is listed in the PDS. "pds" = in the PDS with no certificate in the Certificates document. "certificate" = certificate only.' },
+          certificateTitle: { type: 'STRING', description: 'For "both" or "certificate": the event title copied exactly as printed ON THE CERTIFICATE (not the PDS wording). Empty string for "pds".' },
           ...ITEM_PROPS
         },
-        required: ['title', 'from', 'to', 'hours', 'hoursEstimated', 'role', 'kind', 'source', 'evidence', 'issue']
+        required: ['title', 'from', 'to', 'hours', 'hoursEstimated', 'role', 'kind', 'source', 'certificateTitle', 'evidence', 'issue']
       }
     },
     performance: {
       type: 'ARRAY',
-      description: 'Every IPCR rating period found, MOST RECENT FIRST.',
+      description: 'One entry per IPCR rating period (one per IPCR form), MOST RECENT FIRST. Never one entry per indicator, output, function or category.',
       items: {
         type: 'OBJECT',
         properties: {
@@ -154,10 +155,13 @@ RULES
 3. Work experience: one entry per position/appointment, most recent first. The current job has isOngoing=true and an empty "to". When the Work Experience Sheet and the PDS disagree on dates for the same job, prefer the Work Experience Sheet and mention the conflict in "issue". Flag overlapping positions in "issue".
 3a. STATUS OF APPOINTMENT is mandatory to look for. The Work Experience Sheet usually does NOT state it; the PDS "V. WORK EXPERIENCE" table does, in the columns: Inclusive Dates (From, To) | Position Title | Department/Agency/Office | [Monthly Salary | Salary/Job/Pay Grade, older forms only] | Status of Appointment | Gov't Service (Y/N). For EVERY job, find the matching PDS row (same position, office and dates) and copy its status and Y/N into that entry, even when the other details come from the WES. Also check PDS continuation sheets, text beside the WES position title, and certificates of employment.
 3b. Text extracted from tables can be scattered: "|" marks a column break, and a wrapped cell can put the status or Y/N on the line just above or below the rest of its row. OCR may misspell words (e.g. "Contractua1"). Read neighbouring lines together before concluding a status is missing.
-3c. Do not infer a status from the job title, salary or Y/N flag. Successive appointments with different statuses are separate entries. isGovernment describes the EMPLOYER (a Job Order worker in a government office has isGovernment=true).
+3c. Do not infer a status from the job title, salary or Y/N flag. Successive appointments with different statuses are separate entries. Copy "Temporary" or "Coterminous" as written.
+3d. isGovernment describes the EMPLOYER and you SHOULD infer it from the place of work: any DENR office (Regional Office, PENRO, CENRO, bureaus), other government agency, LGU or state university is government, even if the status is missing, Temporary, Coterminous or Job Order. A private company working on a government project is not government.
 4. Trainings: list each event ONCE. Prefer hours stated on the Certificate; otherwise the PDS. If hours are stated nowhere but exact start/end dates are given and the event is 10 calendar days or fewer and in-person, estimate (weekdays Mon-Fri inclusive x 8), set hoursEstimated=true and say so in "issue". Do not estimate for self-paced/online/long-running courses — use 0 and write "hours not stated" in "issue". Classify "kind" and "role" honestly (an orientation is not a training; a conference is not a training; serving as speaker/resource person/facilitator is not training received) but still LIST them so the reviewer can decide.
 5. Education: list degrees completed and any graduate units claimed. If the PDS claims a degree/units but no Diploma/TOR supports it, still list it and put "not supported by Diploma/TOR" in "issue" ONLY if a Diploma/TOR was provided or listed as unavailable — otherwise leave issue empty.
 6. Eligibility: list only eligibilities/licenses evidenced in the documents. If none, return an empty list. Put "validity/expiry unclear" in "issue" for a license without a visible validity date.
+4a. Certificate check: the reviewer is warned about PDS trainings without a certificate, so "source" must be accurate. A certificate matches only if it is for the same event (title and dates agree, allowing wording or OCR differences). A similar topic on different dates is NOT a match. The PDS itself is never evidence of a certificate.
+7a. An IPCR contains many numbers: Q/E/T scores per indicator, indicator averages, subtotals for Strategic/Core/Support functions, weighted scores, a total overall rating and a rating scale. NONE of these is the answer. Only the value labelled "Final Average Rating" (or "Final Rating") may be returned. If you cannot read that labelled value, leave rating empty.
 7. Performance: list every IPCR rating period you can read, most recent first, with its Final Average Rating exactly as printed (all decimals, no rounding). It is normally near the end of the form; do not use an individual indicator's score or a category subtotal. If only an adjectival rating is shown, leave rating empty and note it.
 8. Keep text in the same capitalization style as the document; the app will uppercase it later.
 9. "warnings": short checklist items for the reviewer. Do not repeat per-entry "issue" notes.

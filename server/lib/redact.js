@@ -114,8 +114,11 @@ const MAX_WORDS_FOR_WHOLE_LINE_REDACTION = 12;
 // appointment, or a date range. Used only when keepRecordRows is requested.
 const STATUS_WORD = /\b(permanent|casual|contractual|job[- ]order|contract of service|temporary|co-?terminous)\b/i;
 const DATE_TOKEN = /\b(\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4})\b/gi;
+// Training titles ("Coastal Zone Management") and the IPCR rating line are
+// substance too; erasing them caused false "no certificate" results.
+const SUBSTANCE_WORD = /\b(training|seminar|workshop|orientation|conference|convention|course|summit|forum|webinar|certificate|management|final average rating)\b/i;
 function isRecordRow(line) {
-  if (STATUS_WORD.test(line)) return true;
+  if (STATUS_WORD.test(line) || SUBSTANCE_WORD.test(line)) return true;
   const dates = line.match(DATE_TOKEN)?.length || 0;
   return dates >= 2 || (dates === 1 && /\b(present|to date)\b/i.test(line));
 }

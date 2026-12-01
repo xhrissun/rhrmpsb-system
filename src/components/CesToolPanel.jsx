@@ -24,7 +24,7 @@ import React, { useState, useRef, useMemo, useCallback, useEffect } from 'react'
 import { Upload, FileSpreadsheet, Sparkles, ClipboardCheck, Download, X, Loader2, AlertTriangle, Plus, Trash2, ChevronDown, ChevronRight, CheckCircle2, RefreshCw, ExternalLink, History } from 'lucide-react';
 import { cesToolAPI } from '../utils/api';
 import { extractTextClientSide } from '../utils/clientTextExtraction';
-import { STATUS_OPTIONS, upper, classifyStatus, standardizeEligibility, ratingString, exactAverage, isCurrentlyPermanent } from '../utils/cesRules';
+import { STATUS_OPTIONS, upper, classifyStatus, isGovernmentOffice, standardizeEligibility, ratingString, exactAverage, isIpcrEligible, resolveIpcrRatings, checkCertificate, needsCertificateWarning } from '../utils/cesRules';
 import { saveDraft, loadDraft, clearDraft, currentUserKey } from '../utils/cesDraft';
 import { withRetry, errorMessage } from '../utils/cesRetry';
 
@@ -77,7 +77,11 @@ function reviewFromSheet(sc) {
 const joinNotes = (...n) => n.filter(Boolean).join(' · ');
 
 // AI extraction result -> editable review model with the CES rules applied.
-function reviewFromAI(r, ipcrText = '') {
+function reviewFromAI(r, docs = []) {
+  const doc = (key) => docs.find(d => d.key === key && !d.insufficient);
+  const ipcrDoc = doc('ipcr');
+  const certDoc = doc('certificates');
+  const certs = { available: !!certDoc, incomplete: !!(certDoc?.truncated || certDoc?.skippedPages), text: certDoc?.text || '' };
   const aiPresent = r.presentPosition || {};
   const same = (a, b) => upper(a).trim() === upper(b).trim();
   const raw = r.workExperience || [];
@@ -88,10 +92,10 @@ function reviewFromAI(r, ipcrText = '') {
   const experience = raw.map(x => {
     // The AI may report the current status only under "present position".
     const statusText = x.status || (x === currentRaw && same(x.position, aiPresent.position) ? aiPresent.status : '');
-    const c = classifyStatus({ raw: statusText, position: x.position, isGovernment: x.isGovernment, govService: x.govService === 'not_stated' ? '' : x.govService });
+    const c = classifyStatus({ raw: statusText, position: x.position, office: x.office, isGovernment: x.isGovernment, govService: x.govService === 'not_stated' ? '' : x.govService });
     const row = {
       id: nid(), include: true, position: x.position, office: x.office, status: c.status, statusAsWritten: statusText || '',
-      from: x.from, to: x.to, isOngoing: !!x.isOngoing, isGovernment: x.isGovernment,
+      from: x.from, to: x.to, isOngoing: !!x.isOngoing, isGovernment: isGovernmentOffice(x.office) || x.isGovernment,
       issue: joinNotes(x.issue, c.note), evidence: x.evidence
     };
     if (x === currentRaw) current = row;
@@ -100,7 +104,7 @@ function reviewFromAI(r, ipcrText = '') {
 
   const presentPosition = current
     ? { position: current.position, office: current.office, status: current.status }
-    : { position: aiPresent.position || '', office: aiPresent.office || '', status: classifyStatus({ raw: aiPresent.status, position: aiPresent.position }).status };
+    : { position: aiPresent.position || '', office: aiPresent.office || '', status: classifyStatus({ raw: aiPresent.status, position: aiPresent.position, office: aiPresent.office }).status };
 
   const eligibility = [];
   for (const e of r.eligibility || []) {
@@ -109,14 +113,9 @@ function reviewFromAI(r, ipcrText = '') {
     eligibility.push({ id: nid(), include: true, name, issue: joinNotes(e.issue, recognized ? '' : 'Not in the standard list — check wording'), evidence: e.evidence });
   }
 
-  let picked = false;
-  const performance = (r.performance || []).map(p => {
-    const rating = ratingString(p.rating);
-    const include = !picked && !!rating; // latest rating, exactly as printed
-    if (include) picked = true;
-    const unverified = rating && ipcrText && !ipcrText.includes(rating) ? 'Rating not found digit-for-digit in the IPCR text — verify' : '';
-    return { id: nid(), include, period: p.period || '', rating, adjectival: p.adjectival || '', issue: joinNotes(p.issue, unverified), evidence: p.evidence || '' };
-  });
+  // Only the value beside "Final Average Rating" is ever pre-ticked.
+  const performance = resolveIpcrRatings(r.performance || [], ipcrDoc?.text || '', { ocr: /ocr/.test(ipcrDoc?.method || '') })
+    .map(p => ({ id: nid(), ...p }));
 
   return {
     ...emptyReview('filled'),
@@ -130,7 +129,8 @@ function reviewFromAI(r, ipcrText = '') {
       // Trainings the candidate DELIVERED (speaker/resource person) are not training received → off by default.
       include: t.role !== 'speaker_or_facilitator',
       title: t.title, from: t.from, to: t.to, hours: t.hours || '', hoursEstimated: t.hoursEstimated,
-      kind: t.kind, role: t.role, issue: t.issue, evidence: t.evidence
+      kind: t.kind, role: t.role, issue: t.issue, evidence: t.evidence,
+      ...checkCertificate(t, certs)
     })),
     performance,
     perfMode: 'average',
@@ -139,8 +139,8 @@ function reviewFromAI(r, ipcrText = '') {
   };
 }
 
-// IPCR counts only for candidates currently PERMANENT (existing sheet entries are kept as encoded).
-const ipcrApplies = (rv) => !!rv.fromSheet || isCurrentlyPermanent(rv.experience);
+// IPCR counts only for candidates currently PERMANENT or CASUAL (existing sheet entries are kept as encoded).
+const ipcrApplies = (rv) => !!rv.fromSheet || isIpcrEligible(rv.experience);
 
 function performanceFinal(rv) {
   if (!ipcrApplies(rv)) return [];
@@ -150,6 +150,12 @@ function performanceFinal(rv) {
   const avg = exactAverage(picked);
   return avg ? [avg] : [];
 }
+
+// Included PDS trainings that still lack a confirmed certificate.
+const certificateProblems = (rv) => (rv.mode === 'filled' ? rv.trainings.filter(t => t.include && needsCertificateWarning(t)) : []);
+// IPCR counts for this candidate and ratings or an IPCR file exist, but nothing is applied.
+const ipcrUnapplied = (rv) => rv.mode === 'filled' && !!rv.fromAI && ipcrApplies(rv) && !performanceFinal(rv).length
+  && (rv.performance.length > 0 || !!rv.docsRead?.ipcr);
 
 // Things the Secretariat should fix before finalizing.
 const missingStatus = (rv) => rv.mode === 'filled' && !rv.fromSheet && rv.experience.some(x => x.include && !x.status);
@@ -256,7 +262,7 @@ function StatusSelect({ value, onChange }) {
     <select className={`${inputCls} ${v ? '' : '!border-amber-400 !bg-amber-50'}`} value={v} onChange={e => onChange(e.target.value)} aria-label="Status">
       <option value="">— STATUS? —</option>
       {STATUS_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-      {v && !STATUS_OPTIONS.includes(v) && <option value={v}>{v} (as in sheet)</option>}
+      {v && !STATUS_OPTIONS.includes(v) && <option value={v}>{v}</option>}
     </select>
   );
 }
@@ -291,6 +297,8 @@ export default function CesToolPanel({ onClose }) {
   const snapshotRef = useRef(null);
   const userKey = useRef(currentUserKey()).current;
   const fileInputRef = useRef(null);
+  const bodyRef = useRef(null);
+  const cardRefs = useRef({});
 
   // ── step 1: upload ──
   const handleFile = async (f) => {
@@ -359,6 +367,7 @@ export default function CesToolPanel({ onClose }) {
             const { arrayBuffer, mimeType, name } = await cesToolAPI.fetchDocument(dbId, df.key);
             const ex = await extractTextClientSide(arrayBuffer, mimeType, name || df.label, {
               ...EXTRACT_OPTIONS,
+              ...(df.key === 'ipcr' ? { rasterScale: 3 } : {}), // sharper scan for the rating digits
               onPage: (n, total) => set('working', `${label} — page ${n} of ${total}…`)
             });
             if (ex.method === 'extraction-error') throw Object.assign(new Error(ex.error), { transient: true });
@@ -418,7 +427,7 @@ export default function CesToolPanel({ onClose }) {
           continue;
         }
         if (status.status === 'done') {
-          const review = reviewFromAI(status.result, docs.find(d => d.key === 'ipcr')?.text || '');
+          const review = reviewFromAI(status.result, docs);
           review.docsRead = Object.fromEntries(docs.map(d => [d.key, d.insufficient ? 'unreadable' : /ocr/.test(d.method) ? 'ocr' : 'text']));
           review.warnings = [
             ...docs.filter(d => d.truncated || d.skippedPages).map(d => `${SHORT_LABELS[d.key]} was too long to read completely — check the original.`),
@@ -564,6 +573,26 @@ export default function CesToolPanel({ onClose }) {
   };
   const discard = () => { if (window.confirm('Discard this CES draft, including all your review edits?')) reset(); };
 
+  // Bring an opened candidate's name to the top of the list. Runs after render,
+  // so the previously open card has already collapsed and positions are final.
+  useEffect(() => {
+    if (!hydrated || step !== 'review' || openIdx == null) return undefined;
+    const frame = requestAnimationFrame(() => {
+      const body = bodyRef.current;
+      const card = cardRefs.current[openIdx];
+      if (!body || !card) return;
+      const top = body.scrollTop + card.getBoundingClientRect().top - body.getBoundingClientRect().top - 8;
+      body.scrollTo({ top, behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [openIdx, step, hydrated]);
+
+  // Review finished candidates while the queue keeps running in the background.
+  const reviewNow = (i) => { setOpenIdx(i); setStep('review'); };
+  const doneList = toAnalyze.filter(i => progress[i]?.state === 'done');
+  const activeList = toAnalyze.filter(i => ['queued', 'working'].includes(progress[i]?.state));
+  const currentIdx = toAnalyze.find(i => progress[i]?.state === 'working');
+
   const retry = (i, opts) => enqueue([i], opts);
   const rerun = (i) => {
     delete docCacheRef.current[i]; // read the files again, they may have been replaced
@@ -596,7 +625,14 @@ export default function CesToolPanel({ onClose }) {
   const download = async () => {
     const names = (list) => list.map(i => parsed.candidates[i].name).join('\n');
     const noStatus = parsed.candidates.map((_, i) => i).filter(i => reviews[i] && missingStatus(reviews[i]));
+    const noRating = parsed.candidates.map((_, i) => i).filter(i => reviews[i] && ipcrUnapplied(reviews[i]));
+    const certLines = parsed.candidates.map((c, i) => {
+      const n = reviews[i] ? certificateProblems(reviews[i]).length : 0;
+      return n ? `${c.name}: ${n}` : '';
+    }).filter(Boolean);
     const warnings = [
+      certLines.length ? `PDS trainings INCLUDED without a confirmed certificate:\n${certLines.join('\n')}` : '',
+      noRating.length ? `No IPCR rating is applied (check the IPCR and tick the Final Average Rating) for:\n${names(noRating)}` : '',
       unfinished.length ? `AI analysis is NOT finished for:\n${names(unfinished)}` : '',
       noStatus.length ? `Work experience STATUS is still blank for:\n${names(noStatus)}` : ''
     ].filter(Boolean);
@@ -656,7 +692,35 @@ export default function CesToolPanel({ onClose }) {
         </div>
 
         {/* body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        {/* what is being worked on: visible in every step */}
+        {parsed && (
+          <dl className="shrink-0 grid grid-cols-2 sm:grid-cols-[2fr_1.5fr_2fr] gap-x-4 gap-y-1 px-5 py-2 border-b bg-teal-50 text-xs">
+            {[
+              ['Position', `${parsed.vacancy?.position || parsed.meta.position || '—'}${(parsed.vacancy?.salaryGrade || parsed.meta.salaryGrade) ? ` (SG ${parsed.vacancy?.salaryGrade || parsed.meta.salaryGrade})` : ''}`],
+              ['Item No.', parsed.meta.itemNumber || '—'],
+              [parsed.vacancy?.assignment ? 'Assignment' : 'Office (from workbook)', parsed.vacancy?.assignment || parsed.meta.office || '—']
+            ].map(([label, value]) => (
+              <div key={label} className="min-w-0 last:col-span-2 sm:last:col-span-1">
+                <dt className="text-[10px] font-bold uppercase tracking-wide text-teal-700">{label}</dt>
+                <dd className="font-semibold text-gray-900 break-words uppercase">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+
+        {/* live progress while reviewing */}
+        {step === 'review' && activeList.length > 0 && (
+          <div className="shrink-0 flex flex-wrap items-center gap-2 px-5 py-1.5 border-b bg-blue-50 text-blue-900 text-xs" role="status">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>
+              <b>{doneList.length} of {toAnalyze.length}</b> ready.
+              {currentIdx != null && <> Now analyzing <b>{parsed.candidates[currentIdx].name}</b>{progress[currentIdx].msg ? ` — ${progress[currentIdx].msg}` : ''}</>}
+            </span>
+            <button onClick={() => setStep('analyze')} className="ml-auto font-semibold underline">View queue</button>
+          </div>
+        )}
+
+        <div ref={bodyRef} className="flex-1 overflow-y-auto px-5 py-4">
           {restoredAt && parsed && (
             <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 text-xs px-3 py-2">
               <History className="w-4 h-4" />
@@ -685,10 +749,7 @@ export default function CesToolPanel({ onClose }) {
 
           {step === 'upload' && parsed && (
             <div>
-              <div className="rounded-xl border bg-teal-50/50 p-3 mb-4 text-sm">
-                <div className="font-bold text-gray-800">{parsed.meta.position} <span className="font-normal text-gray-500">· SG {parsed.meta.salaryGrade} · {parsed.meta.office}</span></div>
-                <div className="text-xs text-gray-500">Item No. {parsed.meta.itemNumber} · File: {parsed.fileName}</div>
-              </div>
+              <div className="text-xs text-gray-500 mb-3">File: {parsed.fileName}</div>
 
               <div className="grid sm:grid-cols-2 gap-4 mb-4">
                 <div>
@@ -763,7 +824,7 @@ export default function CesToolPanel({ onClose }) {
           {/* STEP 2 */}
           {step === 'analyze' && (
             <div className="max-w-2xl mx-auto">
-              <p className="text-sm text-gray-600 mb-3">Reading documents and extracting data, one candidate at a time. Temporary failures are retried automatically. If this window or the browser closes, reopen the CES Tool to continue.</p>
+              <p className="text-sm text-gray-600 mb-3">Reading documents and extracting data, one candidate at a time. You can <b>review finished candidates now</b>; the rest keep running. Temporary failures are retried automatically. If this window or the browser closes, reopen the CES Tool to continue.</p>
               {failed.length > 1 && (
                 <button onClick={() => enqueue(failed)} className="mb-2 text-xs text-teal-700 font-semibold inline-flex items-center gap-1"><RefreshCw className="w-3 h-3" />Retry all {failed.length} failed</button>
               )}
@@ -779,7 +840,12 @@ export default function CesToolPanel({ onClose }) {
                       </div>
                       {p.state === 'queued' && <Badge>Queued</Badge>}
                       {p.state === 'working' && <Loader2 className="w-4 h-4 animate-spin text-teal-600" />}
-                      {p.state === 'done' && <CheckCircle2 className="w-5 h-5 text-green-600" />}
+                      {p.state === 'done' && (
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => reviewNow(i)} className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-teal-600 text-white hover:bg-teal-700">Review now</button>
+                          <CheckCircle2 className="w-5 h-5 text-green-600" />
+                        </div>
+                      )}
                       {p.state === 'error' && <Badge tone="red">Failed</Badge>}
                     </div>
                     {p.state === 'error' && (
@@ -790,6 +856,12 @@ export default function CesToolPanel({ onClose }) {
                           {p.canSkip && <button onClick={() => retry(i, { skipFailed: true })} className="text-[11px] text-amber-700 font-semibold">Continue without the unreadable file(s)</button>}
                         </div>
                       </div>
+                    )}
+                    {p.state === 'done' && reviews[i] && certificateProblems(reviews[i]).length > 0 && (
+                      <div className="mt-1 text-[11px] font-semibold text-red-700 inline-flex items-center gap-1"><AlertTriangle className="w-3 h-3" />{certificateProblems(reviews[i]).length} PDS training(s) without a confirmed certificate</div>
+                    )}
+                    {p.state === 'done' && reviews[i] && ipcrUnapplied(reviews[i]) && (
+                      <div className="mt-1 text-[11px] font-semibold text-amber-800 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />IPCR rating needs your check</div>
                     )}
                     {(p.state === 'done' || p.state === 'error') && <div className="mt-1.5"><DocButtons db={db} docsRead={reviews[i]?.docsRead} /></div>}
                   </div>
@@ -816,7 +888,7 @@ export default function CesToolPanel({ onClose }) {
                 const db = parsed.dbCandidates.find(d => d.id === cfg[idx]?.dbId);
                 const running = ['queued', 'working'].includes(progress[idx]?.state);
                 return (
-                  <div key={idx} className="border rounded-xl mb-3 overflow-hidden">
+                  <div key={idx} ref={el => { cardRefs.current[idx] = el; }} className="border rounded-xl mb-3 overflow-hidden">
                     <button onClick={() => setOpenIdx(open ? null : idx)} className="w-full flex items-center justify-between px-3 py-2 bg-gray-50 hover:bg-gray-100 text-left">
                       <span className="flex items-center gap-2 text-sm font-semibold">
                         {open ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
@@ -826,10 +898,13 @@ export default function CesToolPanel({ onClose }) {
                         {rv.fromAI && <Badge tone="blue">AI draft</Badge>}
                         {!rv.fromAI && rv.mode === 'filled' && <Badge tone="green">Existing</Badge>}
                         {progress[idx]?.state === 'error' && <Badge tone="red">AI failed</Badge>}
-                        {running && <Badge tone="blue">AI running…</Badge>}
+                        {running && <Badge tone="blue">{progress[idx].state === 'queued' ? 'In queue' : 'Analyzing…'}</Badge>}
+                        {progress[idx]?.state === 'done' && <Badge tone="green">Ready</Badge>}
                         {missingStatus(rv) && <Badge tone="amber">Check status</Badge>}
+                        {!running && certificateProblems(rv).length > 0 && <Badge tone="red">{certificateProblems(rv).length} no certificate / check</Badge>}
+                        {!running && ipcrUnapplied(rv) && <Badge tone="amber">Check IPCR</Badge>}
                       </span>
-                      {rv.mode === 'filled' && <span className="text-xs text-gray-500">{tot.yrs} yrs · {tot.hrs} hrs</span>}
+                      {!running && rv.mode === 'filled' && <span className="text-xs text-gray-500">{tot.yrs} yrs · {tot.hrs} hrs</span>}
                     </button>
 
                     {open && (
@@ -840,7 +915,15 @@ export default function CesToolPanel({ onClose }) {
                       </div>
                     )}
 
-                    {open && rv.mode !== 'filled' && (
+                    {/* No editing while queued: the AI result would overwrite it. */}
+                    {open && running && (
+                      <div className="p-3 text-sm text-gray-600 flex items-center gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-teal-600" />
+                        {progress[idx].state === 'queued' ? 'Waiting in the queue.' : 'Being analyzed now.'} This candidate opens for review when finished.
+                      </div>
+                    )}
+
+                    {open && !running && rv.mode !== 'filled' && (
                       <div className="p-3 text-sm text-gray-600">
                         {rv.mode === 'jkt' ? 'This row will read “DID NOT TAKE THE JOB KNOWLEDGE TEST”.' : 'This candidate will be left blank.'}
                         <button onClick={() => addRow(idx, 'experience', { position: '', office: '', status: '', from: '', to: '', isOngoing: false })}
@@ -848,7 +931,7 @@ export default function CesToolPanel({ onClose }) {
                       </div>
                     )}
 
-                    {open && rv.mode === 'filled' && (
+                    {open && !running && rv.mode === 'filled' && (
                       <div className="p-3">
                         {(rv.warnings.length > 0 || rv.unavailableDocs.length > 0) && (
                           <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-900 mb-2">
@@ -915,6 +998,14 @@ export default function CesToolPanel({ onClose }) {
 
                         <SectionTitle onAdd={() => addRow(idx, 'trainings', { title: '', from: '', to: '', hours: '', kind: 'training', role: 'participant' })}>Training programs attended</SectionTitle>
                         <DocButtons db={db} keys={['personalDataSheet', 'certificates']} />
+                        {certificateProblems(rv).length > 0 && (
+                          <div className="rounded-lg border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2 my-1.5" role="alert">
+                            <div className="font-bold flex items-center gap-1"><AlertTriangle className="w-3.5 h-3.5" />Warning: {certificateProblems(rv).length} included PDS training(s) without a confirmed certificate</div>
+                            <ul className="list-disc ml-5 mt-1 uppercase">
+                              {certificateProblems(rv).map(t => <li key={t.id}>{t.title} <span className="normal-case">— {t.certNote}</span></li>)}
+                            </ul>
+                          </div>
+                        )}
                         {rv.trainings.map(t => {
                           const flag = t.role === 'speaker_or_facilitator' ? ['Speaker / facilitator — not training received', 'red']
                             : t.kind === 'orientation' ? ['Orientation — check if it counts', 'amber']
@@ -923,7 +1014,7 @@ export default function CesToolPanel({ onClose }) {
                           const noHrs = !Number(t.hours);
                           return (
                             <RowShell key={t.id} include={t.include} onToggle={() => updRow(idx, 'trainings', t.id, { include: !t.include })} onDelete={() => delRow(idx, 'trainings', t.id)}
-                              issue={t.issue || (t.hoursEstimated ? 'Hours estimated — verify with certificate' : '') || (noHrs ? 'Hours not stated' : '')} evidence={t.evidence} tone={flag || noHrs || t.issue ? 'amber' : ''}>
+                              issue={t.issue || (t.hoursEstimated ? 'Hours estimated — verify with certificate' : '') || (noHrs ? 'Hours not stated' : '')} evidence={t.evidence} tone={flag || noHrs || t.issue || needsCertificateWarning(t) ? 'amber' : ''}>
                               <input className={inputCls + ' mb-1'} placeholder="Title" value={t.title} onChange={e => updRow(idx, 'trainings', t.id, { title: e.target.value })} />
                               <div className="flex flex-wrap items-center gap-2">
                                 <input type="date" className={inputCls + ' !w-36'} value={t.from} onChange={e => updRow(idx, 'trainings', t.id, { from: e.target.value })} />
@@ -932,6 +1023,14 @@ export default function CesToolPanel({ onClose }) {
                                 <input type="number" min="0" className={inputCls + ' !w-20'} placeholder="Hrs" value={t.hours} onChange={e => updRow(idx, 'trainings', t.id, { hours: e.target.value })} />
                                 <span className="text-xs text-gray-500">hrs</span>
                                 {flag && <Badge tone={flag[1]}>{flag[0]}</Badge>}
+                                {t.certStatus === 'found' && <Badge tone="green">{t.certNote}</Badge>}
+                                {needsCertificateWarning(t) && (
+                                  <>
+                                    <Badge tone={t.certStatus === 'missing' ? 'red' : 'amber'}>{t.certNote}</Badge>
+                                    <button type="button" onClick={() => updRow(idx, 'trainings', t.id, { certStatus: 'found', certNote: 'Certificate confirmed by reviewer' })}
+                                      className="text-[11px] font-semibold text-teal-700 underline">I checked: certificate exists</button>
+                                  </>
+                                )}
                               </div>
                             </RowShell>
                           );
@@ -942,7 +1041,12 @@ export default function CesToolPanel({ onClose }) {
                         <DocButtons db={db} keys={['ipcr']} />
                         {!ipcrApplies(rv) && (
                           <div className="rounded border border-amber-200 bg-amber-50 text-amber-900 text-xs px-2 py-1 mb-1.5">
-                            IPCR is <b>not applied</b>: it counts only when the candidate is currently <b>PERMANENT</b> and employed to present (a work experience row ticked, marked “Present”, with status PERMANENT).
+                            IPCR is <b>not applied</b>: it counts only when the candidate is currently <b>PERMANENT</b> or <b>CASUAL</b> and employed to present (a work experience row ticked, marked “Present”, with either status).
+                          </div>
+                        )}
+                        {ipcrUnapplied(rv) && (
+                          <div className="rounded border border-red-300 bg-red-50 text-red-800 text-xs px-2 py-1 mb-1.5" role="alert">
+                            <b>No rating applied.</b> {rv.performance.length ? 'Open the IPCR, then tick the Final Average Rating below (correct it if needed).' : 'The Final Average Rating could not be read. Open the IPCR and use “Add rating”.'}
                           </div>
                         )}
                         {rv.performance.length === 0 && <div className="text-xs text-gray-500 mb-1">No IPCR rating found.</div>}
@@ -950,8 +1054,9 @@ export default function CesToolPanel({ onClose }) {
                           <RowShell key={p.id} include={p.include} onToggle={() => updRow(idx, 'performance', p.id, { include: !p.include })} onDelete={() => delRow(idx, 'performance', p.id)} issue={p.issue} evidence={p.evidence} tone={p.issue ? 'amber' : ''}>
                             <div className="flex items-center gap-2">
                               <input className={inputCls} placeholder="Rating period" value={p.period} onChange={e => updRow(idx, 'performance', p.id, { period: e.target.value })} />
-                              <input type="text" inputMode="decimal" className={inputCls + ' !w-32'} placeholder="Rating" value={p.rating} onChange={e => updRow(idx, 'performance', p.id, { rating: e.target.value })} />
+                              <input type="text" inputMode="decimal" className={inputCls + ' !w-32'} placeholder="Rating" value={p.rating} onChange={e => updRow(idx, 'performance', p.id, { rating: e.target.value, verified: undefined, evidence: 'Edited manually' })} />
                               {p.adjectival && <Badge>{p.adjectival}</Badge>}
+                              {rv.fromAI && p.verified !== undefined && <Badge tone={p.verified ? 'green' : 'red'}>{p.verified ? 'Matches label' : 'Unconfirmed'}</Badge>}
                             </div>
                           </RowShell>
                         ))}
@@ -965,8 +1070,8 @@ export default function CesToolPanel({ onClose }) {
                         <input className={inputCls} placeholder="N/A" value={rv.otherInfo} onChange={e => upd(idx, r => ({ ...r, otherInfo: e.target.value }))} />
 
                         {handling === 'analyze' && (
-                          <button onClick={() => rerun(idx)} disabled={running}
-                            className="mt-4 disabled:opacity-50 inline-flex items-center gap-1 text-xs font-semibold text-teal-700"><RefreshCw className="w-3 h-3" />Re-run AI for this candidate (replaces edits above)</button>
+                          <button onClick={() => rerun(idx)}
+                            className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-teal-700"><RefreshCw className="w-3 h-3" />Re-run AI for this candidate (replaces edits above)</button>
                         )}
                       </div>
                     )}
@@ -994,8 +1099,11 @@ export default function CesToolPanel({ onClose }) {
                 )}
               </>
             )}
-            {step === 'analyze' && !analysisFinished && (
-              <button onClick={stopAndReview} className="px-3 py-1.5 text-sm rounded-lg border bg-white hover:bg-gray-100">Stop &amp; review what’s done</button>
+            {step !== 'upload' && activeList.length > 0 && (
+              <button onClick={stopAndReview} className="px-3 py-1.5 text-sm rounded-lg border bg-white hover:bg-gray-100">Stop analysis</button>
+            )}
+            {step === 'analyze' && !analysisFinished && doneList.length > 0 && (
+              <button onClick={() => reviewNow(doneList[0])} className="px-4 py-1.5 text-sm font-semibold rounded-lg bg-teal-600 text-white hover:bg-teal-700">Review finished ({doneList.length})</button>
             )}
             {step === 'analyze' && analysisFinished && (
               <button onClick={() => { setOpenIdx(toAnalyze[0] ?? 0); setStep('review'); }} className="px-4 py-1.5 text-sm font-semibold rounded-lg bg-teal-600 text-white hover:bg-teal-700">Review extracted data</button>
