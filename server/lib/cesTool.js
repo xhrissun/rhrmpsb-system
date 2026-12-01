@@ -59,6 +59,8 @@ function nameScore(a, b) {
 
 const isSafeUrl = (u) => typeof u === 'string' && /^https:\/\/[^"\s]{1,500}$/.test(u);
 const str = (v, max = 600) => (typeof v === 'string' ? v : v == null ? '' : String(v)).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, max);
+// Everything written into the CES is UPPERCASE (URLs are not touched).
+const up = (v, max) => str(v, max).toLocaleUpperCase('en-PH');
 const isoOrEmpty = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '');
 
 // Never trust the client's JSON: rebuild a clean model with bounded sizes.
@@ -70,27 +72,28 @@ function sanitizeModel(input) {
     candidates: list(m.candidates, 200).map((c, i) => ({
       number: str(c.number || i + 1, 20),
       numUrl: isSafeUrl(c.numUrl) ? c.numUrl : '',
-      name: str(c.name, 200),
+      name: up(c.name, 200),
       nameUrl: isSafeUrl(c.nameUrl) ? c.nameUrl : '',
       mode: ['filled', 'jkt', 'blank'].includes(c.mode) ? c.mode : 'blank',
-      jktText: str(c.jktText, 200),
+      jktText: up(c.jktText, 200),
       presentPosition: {
-        position: str(c.presentPosition?.position, 200),
-        office: str(c.presentPosition?.office, 200),
-        status: str(c.presentPosition?.status, 100)
+        position: up(c.presentPosition?.position, 200),
+        office: up(c.presentPosition?.office, 200),
+        status: up(c.presentPosition?.status, 100)
       },
-      education: list(c.education, 20).map(e => ({ degree: str(e.degree, 300), yearOrUnits: str(e.yearOrUnits, 50) })),
+      education: list(c.education, 20).map(e => ({ degree: up(e.degree, 300), yearOrUnits: up(e.yearOrUnits, 50) })),
       experience: list(c.experience, 60).map(x => ({
-        position: str(x.position, 200), office: str(x.office, 200), status: str(x.status, 100),
+        position: up(x.position, 200), office: up(x.office, 200), status: up(x.status, 100),
         from: isoOrEmpty(x.from), to: isoOrEmpty(x.to), isOngoing: !!x.isOngoing
       })),
-      eligibility: list(c.eligibility, 20).map(e => str(e, 300)),
+      eligibility: list(c.eligibility, 20).map(e => up(e, 300)),
       trainings: list(c.trainings, 120).map(t => ({
-        title: str(t.title, 500), from: isoOrEmpty(t.from), to: isoOrEmpty(t.to),
+        title: up(t.title, 500), from: isoOrEmpty(t.from), to: isoOrEmpty(t.to),
         hours: Number.isFinite(Number(t.hours)) && t.hours !== '' && t.hours != null ? Number(t.hours) : null
       })),
-      performance: list(c.performance, 10).map(p => (Number.isFinite(Number(p)) && p !== '' ? Number(p) : str(p, 50))),
-      otherInfo: str(c.otherInfo, 300)
+      // Ratings stay as strings so the exact printed decimals reach the workbook.
+      performance: list(c.performance, 10).map(p => up(p, 50).trim()),
+      otherInfo: up(c.otherInfo, 300)
     }))
   };
 }
@@ -136,7 +139,11 @@ export function registerCesRoutes(router, deps) {
         : [];
 
       const docFlags = (c) => Object.fromEntries(CES_DOC_FIELDS.map(d => [d.key, !!c[d.key]]));
-      const dbList = dbCandidates.map(c => ({ id: String(c._id), fullName: c.fullName, docs: docFlags(c) }));
+      // Source links so the reviewer can open the same file the tool reads.
+      const docLinks = (c) => Object.fromEntries(CES_DOC_FIELDS
+        .filter(d => /^https?:\/\//i.test(String(c[d.key] || '').trim()))
+        .map(d => [d.key, String(c[d.key]).trim()]));
+      const dbList = dbCandidates.map(c => ({ id: String(c._id), fullName: c.fullName, docs: docFlags(c), links: docLinks(c) }));
 
       const candidates = parsed.candidates.map(sc => {
         const scored = dbList.map(c => ({ c, score: nameScore(sc.name, c.fullName) })).sort((a, b) => b.score - a.score);
@@ -200,7 +207,9 @@ export function registerCesRoutes(router, deps) {
         if (!allowed.has(d.key)) continue;
         const label = CES_DOC_FIELDS.find(f => f.key === d.key).label;
         if (d.insufficient || !d.text) { unavailable.push({ key: d.key, label }); continue; }
-        usable.push({ key: d.key, label, text: redactCandidateText(String(d.text).slice(0, MAX_DOC_CHARS), candidate) });
+        // keepRecordRows: work-experience rows naming a city/province must not be
+        // dropped as "addresses" — they carry the status of appointment.
+        usable.push({ key: d.key, label, text: redactCandidateText(String(d.text).slice(0, MAX_DOC_CHARS), candidate, { keepRecordRows: true }) });
       }
       if (!usable.length) {
         return res.status(422).json({ message: 'None of the candidate\'s documents had readable text. Check the files in Google Drive or fill this candidate in manually.' });

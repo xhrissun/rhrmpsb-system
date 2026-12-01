@@ -110,7 +110,17 @@ function redactIdPatterns(text) {
 // redacted, leaving the rest of the line intact.
 const MAX_WORDS_FOR_WHOLE_LINE_REDACTION = 12;
 
-function redactAddressLines(text) {
+// A work-experience / training row, not an address: it carries a status of
+// appointment, or a date range. Used only when keepRecordRows is requested.
+const STATUS_WORD = /\b(permanent|casual|contractual|job[- ]order|contract of service|temporary|co-?terminous)\b/i;
+const DATE_TOKEN = /\b(\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4})\b/gi;
+function isRecordRow(line) {
+  if (STATUS_WORD.test(line)) return true;
+  const dates = line.match(DATE_TOKEN)?.length || 0;
+  return dates >= 2 || (dates === 1 && /\b(present|to date)\b/i.test(line));
+}
+
+function redactAddressLines(text, { keepRecordRows = false } = {}) {
   const keywordPattern = new RegExp(`\\b(${PH_ADDRESS_KEYWORDS.join('|')})\\b`, 'i');
   const windowPattern = new RegExp(`(?:\\S+\\s+){0,4}\\b(?:${PH_ADDRESS_KEYWORDS.join('|')})\\b(?:\\s+\\S+){0,6}`, 'gi');
 
@@ -118,6 +128,7 @@ function redactAddressLines(text) {
     .split('\n')
     .map(line => {
       if (!keywordPattern.test(line)) return line;
+      if (keepRecordRows && isRecordRow(line)) return line;
 
       const wordCount = line.trim().split(/\s+/).filter(Boolean).length;
       if (wordCount <= MAX_WORDS_FOR_WHOLE_LINE_REDACTION) {
@@ -130,12 +141,12 @@ function redactAddressLines(text) {
 
 // Main entry point. `candidate` is the Mongoose candidate document (needs
 // fullName, optionally dateOfBirth).
-export function redactCandidateText(text, candidate) {
+export function redactCandidateText(text, candidate, options = {}) {
   if (!text) return text;
   let out = text;
   out = redactNames(out, candidate?.fullName);
   out = redactDateOfBirth(out, candidate?.dateOfBirth);
   out = redactIdPatterns(out);
-  out = redactAddressLines(out);
+  out = redactAddressLines(out, options);
   return out;
 }

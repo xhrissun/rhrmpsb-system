@@ -405,7 +405,17 @@ export async function buildFilledWorkbook(templateBuffer, model) {
     });
 
     (cand.performance || []).forEach((p, i) => {
-      ws.getCell(blockFirst + i, 16).value = (typeof p === 'number' || (!isNaN(Number(p)) && p !== '')) ? Number(p) : p;
+      const cell = ws.getCell(blockFirst + i, 16);
+      const text = String(p).trim();
+      if (text !== '' && !isNaN(Number(text))) {
+        cell.value = Number(text);
+        // The template's number format would otherwise DISPLAY a rounded value
+        // (e.g. 4.875 as 4.88). Show exactly as many decimals as the rating has.
+        const decimals = Math.min(10, (/\.(\d+)$/.exec(text)?.[1] || '').length);
+        cell.numFmt = decimals ? `0.${'0'.repeat(decimals)}` : '0';
+      } else {
+        cell.value = text;
+      }
     });
 
     ws.getCell(blockFirst, 17).value = cand.otherInfo || 'N/A';

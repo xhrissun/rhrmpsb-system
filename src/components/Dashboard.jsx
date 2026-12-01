@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { clearDraft as clearCesDraft } from '../utils/cesDraft';
 import RaterView from './RaterView';
 import SecretariatView from './SecretariatView';
 import AdminView from './AdminView';
@@ -1392,6 +1393,7 @@ const Dashboard = ({ user, onLogout }) => {
   };
 
   const performLogout = () => {
+    clearCesDraft(String(user._id || user.id)); // candidate data must not outlive a manual logout
     localStorage.removeItem(`rater_${user._id}_selectedAssignment`);
     localStorage.removeItem(`rater_${user._id}_selectedPosition`);
     localStorage.removeItem(`rater_${user._id}_selectedItemNumber`);

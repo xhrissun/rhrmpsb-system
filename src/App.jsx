@@ -7,11 +7,14 @@ import Dashboard from './components/Dashboard';
 import IdleTimeoutMonitor from './components/IdleTimeoutMonitor';
 import { authAPI, usersAPI } from './utils/api';
 import { isBusy } from './utils/busyTracker';
+import { purgeExpiredDrafts } from './utils/cesDraft';
 import { ToastProvider } from './utils/ToastContext';
 
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => { purgeExpiredDrafts(); }, []);
 
   useEffect(() => {
     const initAuth = async () => {

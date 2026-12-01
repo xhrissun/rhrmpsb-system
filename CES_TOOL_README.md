@@ -20,7 +20,19 @@ CHANGED  src/components/SecretariatView.jsx   button + <CesToolPanel/> mount
 3. Redeploy server (Render) and frontend (gh-pages). No new env vars (uses GEMINI_API_KEY already set).
 
 ## Notes
-- Uploaded workbook is never stored; extraction jobs live in memory for 30 min.
+- Uploaded workbook is never stored on the server; extraction jobs live in memory for 30 min.
+- Recovery draft: the browser (IndexedDB, per user) keeps the workbook, review edits and, only until a
+  candidate finishes, the extracted document text. Expires 24 h after the last change; removed by
+  "Discard draft" or manual logout. Idle/session timeout keeps it so work can continue after signing in.
+- Temporary failures retry automatically; reopening the tool continues an interrupted analysis.
 - Document text is redacted (names/DOB/IDs/addresses) before it goes to Gemini — same as the existing evaluator.
 - Documents are fetched through Render (/ces-tool/document/...), not the Cloudflare Worker.
 - Only the CES sheet is changed. The CER sheet is untouched.
+## Encoding rules (src/utils/cesRules.js)
+- Text is written in UPPERCASE.
+- Status is PERMANENT, CASUAL, CONTRACTUAL or PRIVATE. Job Order / COS / non-government = PRIVATE.
+  Other government appointment types (temporary, co-terminous, etc.) show PRIVATE with a review note.
+  Government work with no detectable status stays blank for the reviewer.
+- Eligibility uses standard names (CS PROFESSIONAL, CS SUB-PROFESSIONAL, FORESTER, AGRICULTURIST, ...).
+- IPCR is applied only when an ongoing work-experience row is PERMANENT. The latest Final Average Rating
+  is ticked by default and written with all its decimals (no rounding).

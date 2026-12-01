@@ -51,6 +51,9 @@ function getOcrWorker() {
     // src/lib/pdfParser.js) — this is the browser's own network request,
     // not the server's.
     ocrWorkerPromise = createWorker('eng');
+    // A failed start (e.g. network drop while downloading) must not be cached,
+    // otherwise every retry fails until the page is reloaded.
+    ocrWorkerPromise.catch(() => { ocrWorkerPromise = null; });
   }
   return ocrWorkerPromise;
 }
@@ -103,7 +106,11 @@ async function extractPdfTextLayer(arrayBuffer) {
 // top-to-bottom and fragments within a line left-to-right by X position.
 const LINE_Y_TOLERANCE = 2;
 
-function reconstructLines(items) {
+// A horizontal gap wider than this (PDF units) is treated as a table-column
+// break when columnBreaks is on, so "position | office | status | Y" survives.
+const COLUMN_GAP = 8;
+
+function reconstructLines(items, columnBreaks = false) {
   if (!items.length) return '';
   const lines = [];
   for (const item of items) {
@@ -114,18 +121,24 @@ function reconstructLines(items) {
       line = { y, fragments: [] };
       lines.push(line);
     }
-    line.fragments.push({ x, str: item.str });
+    line.fragments.push({ x, str: item.str, width: item.width || 0 });
   }
   lines.sort((a, b) => b.y - a.y); // PDF Y increases upward -> descending = top to bottom
   return lines
-    .map(line =>
-      line.fragments
+    .map(line => {
+      let end = null;
+      return line.fragments
         .sort((a, b) => a.x - b.x)
-        .map(f => f.str)
+        .filter(f => !columnBreaks || f.str.trim())
+        .map(f => {
+          const gap = columnBreaks && end != null && f.x - end > COLUMN_GAP;
+          end = f.x + f.width;
+          return gap ? `| ${f.str}` : f.str;
+        })
         .join(' ')
         .replace(/\s+/g, ' ')
-        .trim()
-    )
+        .trim();
+    })
     .filter(Boolean)
     .join('\n');
 }
@@ -182,6 +195,59 @@ async function rasterizeAndOcrPdf(arrayBuffer) {
     }
 
     return pageTexts.join('\n\n').trim();
+  } finally {
+    await pdfDoc.destroy();
+  }
+}
+
+// A page with less real text than this is assumed to be a scan (a scanner
+// watermark or page number alone must not stop that page from being OCR'd).
+const MIN_PAGE_TEXT_CHARS = 200;
+
+// Page-by-page: use the text layer where there is one and OCR only the pages
+// that need it. Handles PDFs that mix typed and scanned pages.
+async function extractPdfPageByPage(arrayBuffer, { maxOcrPages, onPage }) {
+  const pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise;
+  try {
+    const out = [];
+    let ocrPages = 0;
+    let skippedPages = 0;
+    for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+      onPage?.(pageNum, pdfDoc.numPages);
+      // eslint-disable-next-line no-await-in-loop
+      const page = await pdfDoc.getPage(pageNum);
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const content = await page.getTextContent();
+        let text = reconstructLines(content.items, true);
+        if (text.length < MIN_PAGE_TEXT_CHARS) {
+          if (ocrPages >= maxOcrPages) {
+            skippedPages++;
+          } else {
+            ocrPages++;
+            // eslint-disable-next-line no-await-in-loop
+            const worker = await getOcrWorker();
+            const viewport = page.getViewport({ scale: RASTER_SCALE });
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.ceil(viewport.width);
+            canvas.height = Math.ceil(viewport.height);
+            // 'print' intent keeps rendering while the tab is in the background (see below).
+            // eslint-disable-next-line no-await-in-loop
+            await page.render({ canvasContext: canvas.getContext('2d'), viewport, intent: 'print' }).promise;
+            // eslint-disable-next-line no-await-in-loop
+            const { data } = await worker.recognize(canvas);
+            const ocr = (data?.text || '').trim();
+            if (ocr.length > text.length) text = ocr;
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+        if (text) out.push(`[Page ${pageNum}]\n${text}`);
+      } finally {
+        page.cleanup();
+      }
+    }
+    return { text: out.join('\n\n').trim(), ocrPages, skippedPages, pages: pdfDoc.numPages };
   } finally {
     await pdfDoc.destroy();
   }
@@ -279,7 +345,7 @@ function stripDropdownNoiseCells(cells) {
   return out;
 }
 
-async function extractFromXlsx(arrayBuffer) {
+async function extractFromXlsx(arrayBuffer, { formattedValues = false } = {}) {
   const XLSX = await import('xlsx');
   let workbook;
   try {
@@ -299,7 +365,7 @@ async function extractFromXlsx(arrayBuffer) {
     );
   }
   const sheetTexts = workbook.SheetNames.map(name => {
-    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, blankrows: false, defval: '' });
+    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, blankrows: false, defval: '', raw: !formattedValues, ...(formattedValues ? { dateNF: 'mm/dd/yyyy' } : {}) });
     const lines = rows
       .map(row => row.map(cell => String(cell ?? '').trim()).filter(Boolean))
       .map(stripDropdownNoiseCells)
@@ -319,10 +385,10 @@ async function extractFromXlsx(arrayBuffer) {
 // regardless of what new document types or edge cases show up later.
 const MAX_EXTRACTED_CHARS = 6000;
 
-function capExtractedText(text) {
-  if (!text || text.length <= MAX_EXTRACTED_CHARS) return text;
-  const omitted = text.length - MAX_EXTRACTED_CHARS;
-  return text.slice(0, MAX_EXTRACTED_CHARS) +
+function capExtractedText(text, maxChars = MAX_EXTRACTED_CHARS) {
+  if (!text || text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  return text.slice(0, maxChars) +
     `\n\n[... truncated — ${omitted.toLocaleString()} more characters omitted. ` +
     `This usually means the extracted content included non-essential formatting/padding; ` +
     `check the original document directly if detail beyond this point matters. ...]`;
@@ -331,16 +397,36 @@ function capExtractedText(text) {
 // Extracts text from one document's raw bytes, entirely client-side.
 // Returns { text, method, insufficient, error? } — same shape the server
 // used to produce internally, now built in the browser and POSTed back.
-export async function extractTextClientSide(arrayBuffer, mimeType, fileName = '') {
-  const result = await extractTextClientSideRaw(arrayBuffer, mimeType, fileName);
-  return { ...result, text: capExtractedText(result.text) };
+// options (all optional; defaults keep the AI evaluator's behaviour):
+//   maxChars        per-document text limit
+//   pageByPage      OCR individual scanned pages, keep table columns apart
+//   maxOcrPages     OCR page limit when pageByPage is on
+//   formattedValues read Excel cells as displayed (dates stay dates)
+//   onPage          (page, total) progress callback
+export async function extractTextClientSide(arrayBuffer, mimeType, fileName = '', options = {}) {
+  const result = await extractTextClientSideRaw(arrayBuffer, mimeType, fileName, options);
+  const maxChars = options.maxChars || MAX_EXTRACTED_CHARS;
+  return {
+    ...result,
+    truncated: (result.text || '').length > maxChars,
+    text: capExtractedText(result.text, maxChars)
+  };
 }
 
-async function extractTextClientSideRaw(arrayBuffer, mimeType, fileName = '') {
+async function extractTextClientSideRaw(arrayBuffer, mimeType, fileName = '', options = {}) {
   const lowerName = (fileName || '').toLowerCase();
 
   try {
     if (mimeType === 'application/pdf' || lowerName.endsWith('.pdf')) {
+      if (options.pageByPage) {
+        const r = await extractPdfPageByPage(arrayBuffer, { maxOcrPages: options.maxOcrPages || MAX_RASTERIZE_PAGES, onPage: options.onPage });
+        return {
+          text: r.text,
+          method: r.ocrPages ? (r.ocrPages === r.pages ? 'pdf-rasterized-ocr' : 'pdf-text+ocr') : 'pdf-text-layer',
+          insufficient: r.text.length < MIN_USABLE_CHARS,
+          pages: r.pages, ocrPages: r.ocrPages, skippedPages: r.skippedPages
+        };
+      }
       const textLayer = await extractPdfTextLayer(arrayBuffer);
       if (textLayer.length >= MIN_USABLE_CHARS) {
         return { text: textLayer, method: 'pdf-text-layer', insufficient: false };
@@ -381,7 +467,7 @@ async function extractTextClientSideRaw(arrayBuffer, mimeType, fileName = '') {
       mimeType === 'application/vnd.ms-excel' ||
       lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')
     ) {
-      const text = await extractFromXlsx(arrayBuffer);
+      const text = await extractFromXlsx(arrayBuffer, options);
       return { text, method: 'xlsx', insufficient: text.length < MIN_USABLE_CHARS };
     }
 

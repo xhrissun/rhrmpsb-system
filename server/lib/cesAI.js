@@ -29,7 +29,7 @@ export const CES_RESPONSE_SCHEMA = {
       properties: {
         position: { type: 'STRING' },
         office: { type: 'STRING' },
-        status: { type: 'STRING', description: 'Status of appointment exactly as written (PERMANENT, CASUAL, CONTRACTUAL, JOB ORDER, etc.). Empty if not stated.' }
+        status: { type: 'STRING', description: 'Status of appointment of that current job exactly as written (look in BOTH the PDS work experience row and the WES). Empty if not stated.' }
       },
       required: ['position', 'office', 'status']
     },
@@ -54,14 +54,15 @@ export const CES_RESPONSE_SCHEMA = {
         properties: {
           position: { type: 'STRING' },
           office: { type: 'STRING', description: 'Department/agency/office.' },
-          status: { type: 'STRING', description: 'Status of appointment as written; empty if not stated.' },
+          status: { type: 'STRING', description: 'Status of appointment exactly as written for THIS position (e.g. "Permanent", "Casual", "Contractual", "Job Order", "COS"). Taken from the PDS "Status of Appointment" column, or the WES / certificate of employment if written there. Empty only if none of them states it.' },
+          govService: { type: 'STRING', enum: ['Y', 'N', 'not_stated'], description: 'The PDS "Gov\'t Service (Y/N)" column for this row.' },
           from: { type: 'STRING', description: DATE_DESC },
           to: { type: 'STRING', description: DATE_DESC + ' Empty if the position is ongoing ("present").' },
           isOngoing: { type: 'BOOLEAN', description: 'true if the document says "present"/"to date"/has no end date for the current job.' },
           isGovernment: { type: 'BOOLEAN', description: 'true if the employer is a Philippine government office.' },
           ...ITEM_PROPS
         },
-        required: ['position', 'office', 'status', 'from', 'to', 'isOngoing', 'isGovernment', 'evidence', 'issue']
+        required: ['position', 'office', 'status', 'from', 'to', 'isOngoing', 'govService', 'isGovernment', 'evidence', 'issue']
       }
     },
     eligibility: {
@@ -70,7 +71,7 @@ export const CES_RESPONSE_SCHEMA = {
       items: {
         type: 'OBJECT',
         properties: {
-          name: { type: 'STRING', description: 'e.g. "CSC PROFESSIONAL", "CSC SUB-PROFESSIONAL", "RA 1080 FORESTER", "RA 1080 (BAR)". Keep it short.' },
+          name: { type: 'STRING', description: 'Standard short name only: "CS PROFESSIONAL", "CS SUB-PROFESSIONAL", or the PROFESSION for board/RA 1080 licenses, e.g. "FORESTER", "AGRICULTURIST", "CIVIL ENGINEER". Never "board exam in ..." or "licensure examination for ...".' },
           ...ITEM_PROPS
         },
         required: ['name', 'evidence', 'issue']
@@ -102,7 +103,7 @@ export const CES_RESPONSE_SCHEMA = {
         type: 'OBJECT',
         properties: {
           period: { type: 'STRING', description: 'e.g. "Jan-Jun 2025" or "CY 2024"; empty if unclear.' },
-          rating: { type: 'NUMBER', description: 'Numerical final/average rating (e.g. 4.85). 0 if not legible.' },
+          rating: { type: 'STRING', description: 'The "Final Average Rating" printed on the IPCR, copied digit for digit with ALL decimal places (e.g. "4.875", "4.500"). Never round, shorten or compute it. Empty if not legible or not printed.' },
           adjectival: { type: 'STRING', description: 'e.g. "Outstanding" if written; else empty.' },
           ...ITEM_PROPS
         },
@@ -151,10 +152,13 @@ RULES
 1. Copy facts; do not invent. If a value is not in the documents, leave it empty (or 0 for hours/rating) and say why in "issue".
 2. Dates: PDS dates are usually mm/dd/yyyy — return ISO yyyy-mm-dd. If only a month and year or just a year is given, return "" for that date and note it in "issue" — never guess a day.
 3. Work experience: one entry per position/appointment, most recent first. The current job has isOngoing=true and an empty "to". When the Work Experience Sheet and the PDS disagree on dates for the same job, prefer the Work Experience Sheet and mention the conflict in "issue". Flag overlapping positions in "issue".
+3a. STATUS OF APPOINTMENT is mandatory to look for. The Work Experience Sheet usually does NOT state it; the PDS "V. WORK EXPERIENCE" table does, in the columns: Inclusive Dates (From, To) | Position Title | Department/Agency/Office | [Monthly Salary | Salary/Job/Pay Grade, older forms only] | Status of Appointment | Gov't Service (Y/N). For EVERY job, find the matching PDS row (same position, office and dates) and copy its status and Y/N into that entry, even when the other details come from the WES. Also check PDS continuation sheets, text beside the WES position title, and certificates of employment.
+3b. Text extracted from tables can be scattered: "|" marks a column break, and a wrapped cell can put the status or Y/N on the line just above or below the rest of its row. OCR may misspell words (e.g. "Contractua1"). Read neighbouring lines together before concluding a status is missing.
+3c. Do not infer a status from the job title, salary or Y/N flag. Successive appointments with different statuses are separate entries. isGovernment describes the EMPLOYER (a Job Order worker in a government office has isGovernment=true).
 4. Trainings: list each event ONCE. Prefer hours stated on the Certificate; otherwise the PDS. If hours are stated nowhere but exact start/end dates are given and the event is 10 calendar days or fewer and in-person, estimate (weekdays Mon-Fri inclusive x 8), set hoursEstimated=true and say so in "issue". Do not estimate for self-paced/online/long-running courses — use 0 and write "hours not stated" in "issue". Classify "kind" and "role" honestly (an orientation is not a training; a conference is not a training; serving as speaker/resource person/facilitator is not training received) but still LIST them so the reviewer can decide.
 5. Education: list degrees completed and any graduate units claimed. If the PDS claims a degree/units but no Diploma/TOR supports it, still list it and put "not supported by Diploma/TOR" in "issue" ONLY if a Diploma/TOR was provided or listed as unavailable — otherwise leave issue empty.
 6. Eligibility: list only eligibilities/licenses evidenced in the documents. If none, return an empty list. Put "validity/expiry unclear" in "issue" for a license without a visible validity date.
-7. Performance: list every IPCR rating period you can read, most recent first, with the numerical rating. If an IPCR shows only an adjectival rating, set rating to 0 and note it.
+7. Performance: list every IPCR rating period you can read, most recent first, with its Final Average Rating exactly as printed (all decimals, no rounding). It is normally near the end of the form; do not use an individual indicator's score or a category subtotal. If only an adjectival rating is shown, leave rating empty and note it.
 8. Keep text in the same capitalization style as the document; the app will uppercase it later.
 9. "warnings": short checklist items for the reviewer. Do not repeat per-entry "issue" notes.
 
@@ -169,13 +173,16 @@ export async function extractCesDataWithAI({ caseRef, vacancyInfo = {}, document
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error('GEMINI_API_KEY environment variable is not set');
 
-  // Same size guard as the evaluator: drop the longest documents first.
+  // Size guard. PDS, WES and IPCR are filled in first so a long certificates
+  // bundle can never push out the documents that carry status and ratings.
   const MAX_TOTAL_CHARS = 400_000;
+  const PRIORITY = ['personalDataSheet', 'workExperienceSheet', 'ipcr'];
+  const rank = (k) => (PRIORITY.includes(k) ? PRIORITY.indexOf(k) : PRIORITY.length);
   const normalized = documentTexts.map(d => ({ ...d, text: normalizeForPrompt(d.text) }));
   let total = 0;
   const kept = [];
   const dropped = [];
-  for (const d of [...normalized].sort((a, b) => a.text.length - b.text.length)) {
+  for (const d of [...normalized].sort((a, b) => rank(a.key) - rank(b.key) || a.text.length - b.text.length)) {
     if (total + d.text.length > MAX_TOTAL_CHARS) { dropped.push({ key: d.key, label: d.label }); continue; }
     total += d.text.length;
     kept.push(d);
