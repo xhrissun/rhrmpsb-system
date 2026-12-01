@@ -287,10 +287,12 @@ export default function CesToolPanel({ onClose }) {
   const [restoredAt, setRestoredAt] = useState(null);
   const [draftWarning, setDraftWarning] = useState(false);
   const [pendingResume, setPendingResume] = useState([]);
+  const [checked, setChecked] = useState({});   // idx -> true once the reviewer has checked that candidate
+  const [hideChecked, setHideChecked] = useState(false);
   const [tick, setTick] = useState(0); // bumps when the refs below change, to re-save the draft
   const docCacheRef = useRef({}); // idx -> { dbId, docs: { key: extraction } }; dropped once the AI finishes
   const jobsRef = useRef({});     // idx -> server job id, so a reload re-attaches instead of paying again
-  const queueRef = useRef([]);    // [{ idx, skipFailed }]
+  const queueRef = useRef([]);    // [{ idx }]
   const runTokenRef = useRef(0);  // changing it cancels the current run
   const runningRef = useRef(0);   // token of the active worker loop (0 = idle)
   const latestRef = useRef({});
@@ -311,6 +313,7 @@ export default function CesToolPanel({ onClose }) {
       jobsRef.current = {};
       setReviews({});
       setProgress({});
+      setChecked({});
       setOpenIdx(null);
       setRestoredAt(null);
       setFile(f);
@@ -340,7 +343,7 @@ export default function CesToolPanel({ onClose }) {
   // ── step 2: analyze ──
   latestRef.current = { parsed, cfg, docKeys };
 
-  const analyzeOne = useCallback(async (idx, token, { skipFailed = false } = {}) => {
+  const analyzeOne = useCallback(async (idx, token) => {
     const { parsed: p0, cfg: c0, docKeys: keys } = latestRef.current;
     const dbId = c0[idx]?.dbId;
     const db = p0.dbCandidates.find(d => d.id === dbId);
@@ -382,11 +385,17 @@ export default function CesToolPanel({ onClose }) {
           touch();
         } catch (e) {
           if (stopped()) return;
-          // Never analyze with a document silently missing: that is how wrong or
-          // blank values slip into the sheet. The reviewer must choose to skip.
-          if (!skipFailed) throw Object.assign(new Error(`Could not read ${df.label}: ${errorMessage(e)}`), { canSkip: true });
+          // A document that cannot be read (after the automatic retries above) is
+          // SKIPPED, not fatal: the rest of the candidate's documents are still
+          // analyzed. It is never silent — it is listed under "Could not read" and
+          // tagged "unreadable" in the review, so the reviewer checks it by hand.
           docs.push({ key: df.key, text: '', insufficient: true, method: 'drive-fetch-error', error: errorMessage(e) });
         }
+      }
+      // Skipping one document is fine; having NOTHING to analyze is a real failure,
+      // and the real reason (not a generic "no readable text") is what to show.
+      if (docs.length && docs.every(d => d.insufficient) && docs.some(d => d.method === 'drive-fetch-error')) {
+        throw new Error(`No document could be read — ${docs.filter(d => d.method === 'drive-fetch-error').map(d => `${SHORT_LABELS[d.key]}: ${d.error}`).join('; ')}`);
       }
 
       let aiTries = 0;
@@ -430,6 +439,7 @@ export default function CesToolPanel({ onClose }) {
           const review = reviewFromAI(status.result, docs);
           review.docsRead = Object.fromEntries(docs.map(d => [d.key, d.insufficient ? 'unreadable' : /ocr/.test(d.method) ? 'ocr' : 'text']));
           review.warnings = [
+            ...docs.filter(d => d.method === 'drive-fetch-error').map(d => `${SHORT_LABELS[d.key]} was skipped — it could not be read (${d.error}). Check it by hand.`),
             ...docs.filter(d => d.truncated || d.skippedPages).map(d => `${SHORT_LABELS[d.key]} was too long to read completely — check the original.`),
             ...review.warnings
           ];
@@ -441,7 +451,7 @@ export default function CesToolPanel({ onClose }) {
         }
       }
     } catch (e) {
-      set('error', errorMessage(e), { canSkip: !!e.canSkip });
+      set('error', errorMessage(e));
     }
   }, []);
 
@@ -454,7 +464,7 @@ export default function CesToolPanel({ onClose }) {
     while (token === runTokenRef.current && queueRef.current.length) {
       const job = queueRef.current[0];
       // eslint-disable-next-line no-await-in-loop
-      await analyzeOne(job.idx, token, job);
+      await analyzeOne(job.idx, token);
       if (token === runTokenRef.current) queueRef.current.shift();
     }
     if (runningRef.current === token) runningRef.current = 0;
@@ -493,6 +503,7 @@ export default function CesToolPanel({ onClose }) {
     jobsRef.current = {};
     seedReviews();
     setProgress({});
+    setChecked({});
     setStep('analyze');
     enqueue(toAnalyze);
   };
@@ -514,7 +525,7 @@ export default function CesToolPanel({ onClose }) {
         setFile(new File([d.file], d.fileName || 'CES.xlsx', { type: d.file.type }));
         setParsed(d.parsed); setCfg(d.cfg || {}); setCutoff(d.cutoff || todayISO());
         setDocKeys(new Set(d.docKeys || [])); setReviews(d.reviews || {}); setOpenIdx(d.openIdx ?? null);
-        setProgress(d.progress || {}); setStep(d.step || 'upload');
+        setProgress(d.progress || {}); setChecked(d.checked || {}); setStep(d.step || 'upload');
         setRestoredAt(d.savedAt);
         // Continue interrupted work. In the analysis step failed ones are tried again too.
         const resume = Object.entries(d.progress || {})
@@ -535,7 +546,7 @@ export default function CesToolPanel({ onClose }) {
 
   snapshotRef.current = hydrated && parsed && file
     ? () => ({
-        file, fileName: file.name, parsed, cfg, cutoff, docKeys: [...docKeys], step, reviews, progress, openIdx,
+        file, fileName: file.name, parsed, cfg, cutoff, docKeys: [...docKeys], step, reviews, progress, openIdx, checked,
         docCache: docCacheRef.current, jobs: jobsRef.current
       })
     : null;
@@ -551,7 +562,7 @@ export default function CesToolPanel({ onClose }) {
   useEffect(() => {
     if (saveTimerRef.current) return;
     saveTimerRef.current = setTimeout(() => { saveTimerRef.current = null; flushDraft(); }, 300);
-  }, [hydrated, file, parsed, cfg, cutoff, docKeys, step, reviews, progress, openIdx, tick, flushDraft]);
+  }, [hydrated, file, parsed, cfg, cutoff, docKeys, step, reviews, progress, openIdx, checked, tick, flushDraft]);
   useEffect(() => () => { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }, []);
 
   useEffect(() => {
@@ -568,7 +579,7 @@ export default function CesToolPanel({ onClose }) {
     clearDraft(userKey);
     docCacheRef.current = {};
     jobsRef.current = {};
-    setParsed(null); setFile(null); setCfg({}); setReviews({}); setProgress({});
+    setParsed(null); setFile(null); setCfg({}); setReviews({}); setProgress({}); setChecked({}); setHideChecked(false);
     setOpenIdx(null); setStep('upload'); setError(''); setRestoredAt(null); setCutoff(todayISO());
   };
   const discard = () => { if (window.confirm('Discard this CES draft, including all your review edits?')) reset(); };
@@ -593,12 +604,15 @@ export default function CesToolPanel({ onClose }) {
   const activeList = toAnalyze.filter(i => ['queued', 'working'].includes(progress[i]?.state));
   const currentIdx = toAnalyze.find(i => progress[i]?.state === 'working');
 
-  const retry = (i, opts) => enqueue([i], opts);
+  const retry = (i) => enqueue([i]);
   const rerun = (i) => {
     delete docCacheRef.current[i]; // read the files again, they may have been replaced
     delete jobsRef.current[i];
+    setChecked(c => ({ ...c, [i]: false })); // new AI result replaces what was checked
     enqueue([i]);
   };
+  const toggleChecked = (i) => setChecked(c => ({ ...c, [i]: !c[i] }));
+  const checkedCount = Object.values(checked).filter(Boolean).length;
 
   // ── review edits ──
   const upd = (idx, fn) => setReviews(r => ({ ...r, [idx]: fn(r[idx]) }));
@@ -835,7 +849,7 @@ export default function CesToolPanel({ onClose }) {
                   <div key={i} className="border rounded-lg px-3 py-2 mb-2 text-sm">
                     <div className="flex items-center justify-between gap-3">
                       <div>
-                        <div className="font-medium">{parsed.candidates[i].name}</div>
+                        <div className="font-medium flex items-center gap-2">{parsed.candidates[i].name}{checked[i] && <Badge tone="green">Checked ✓</Badge>}</div>
                         {p.msg && p.state !== 'error' && <div className="text-xs text-gray-500">{p.msg}</div>}
                       </div>
                       {p.state === 'queued' && <Badge>Queued</Badge>}
@@ -853,7 +867,6 @@ export default function CesToolPanel({ onClose }) {
                         <div className="text-[11px] text-red-600 break-words">{p.msg}</div>
                         <div className="flex gap-3 mt-1">
                           <button onClick={() => retry(i)} className="text-[11px] text-teal-700 font-semibold inline-flex items-center gap-1"><RefreshCw className="w-3 h-3" />Retry</button>
-                          {p.canSkip && <button onClick={() => retry(i, { skipFailed: true })} className="text-[11px] text-amber-700 font-semibold">Continue without the unreadable file(s)</button>}
                         </div>
                       </div>
                     )}
@@ -876,23 +889,33 @@ export default function CesToolPanel({ onClose }) {
               <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs px-3 py-2 mb-3">
                 Everything the AI found is listed below. <b>Untick</b> what should not appear in the CES, edit any value, or add rows. Dates are shown exactly as read; empty dates need your input. The AI can make mistakes — compare against the actual documents.
               </div>
+              <div className="flex flex-wrap items-center gap-3 mb-3 text-xs">
+                <span className="font-semibold text-gray-700">{checkedCount} of {parsed.candidates.length} checked</span>
+                <label className="inline-flex items-center gap-1 text-gray-700">
+                  <input type="checkbox" className="accent-teal-600" checked={hideChecked} onChange={e => setHideChecked(e.target.checked)} />Hide checked candidates
+                </label>
+                {checkedCount > 0 && <button onClick={() => { if (window.confirm('Clear all “checked” marks?')) setChecked({}); }} className="font-semibold text-gray-500 underline">Clear marks</button>}
+              </div>
               {stoppedList.length + failed.length > 0 && (
                 <button onClick={() => enqueue([...stoppedList, ...failed])} className="mb-3 text-xs text-teal-700 font-semibold inline-flex items-center gap-1"><RefreshCw className="w-3 h-3" />Continue AI analysis for {stoppedList.length + failed.length} unfinished candidate(s)</button>
               )}
               {parsed.candidates.map((sc, idx) => {
                 const rv = reviews[idx];
                 if (!rv) return null;
+                if (hideChecked && checked[idx] && openIdx !== idx) return null;
                 const open = openIdx === idx;
                 const tot = totalsFor(rv, cutoff);
                 const handling = cfg[idx]?.handling;
                 const db = parsed.dbCandidates.find(d => d.id === cfg[idx]?.dbId);
                 const running = ['queued', 'working'].includes(progress[idx]?.state);
                 return (
-                  <div key={idx} ref={el => { cardRefs.current[idx] = el; }} className="border rounded-xl mb-3 overflow-hidden">
-                    <button onClick={() => setOpenIdx(open ? null : idx)} className="w-full flex items-center justify-between px-3 py-2 bg-gray-50 hover:bg-gray-100 text-left">
+                  <div key={idx} ref={el => { cardRefs.current[idx] = el; }} className={`border rounded-xl mb-3 overflow-hidden ${checked[idx] ? 'border-green-400' : ''}`}>
+                    <div className={`flex items-stretch ${checked[idx] ? 'bg-green-50' : 'bg-gray-50'}`}>
+                    <button onClick={() => setOpenIdx(open ? null : idx)} className={`flex-1 min-w-0 flex items-center justify-between px-3 py-2 text-left ${checked[idx] ? 'hover:bg-green-100' : 'hover:bg-gray-100'}`}>
                       <span className="flex items-center gap-2 text-sm font-semibold">
                         {open ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                         {sc.number}. {sc.name}
+                        {checked[idx] && <Badge tone="green">Checked ✓</Badge>}
                         {handling === 'jkt' && <Badge>Did not take JKT</Badge>}
                         {(handling === 'blank') && <Badge tone="amber">Blank</Badge>}
                         {rv.fromAI && <Badge tone="blue">AI draft</Badge>}
@@ -906,6 +929,14 @@ export default function CesToolPanel({ onClose }) {
                       </span>
                       {!running && rv.mode === 'filled' && <span className="text-xs text-gray-500">{tot.yrs} yrs · {tot.hrs} hrs</span>}
                     </button>
+                    {!running && (
+                      <button onClick={() => toggleChecked(idx)} aria-pressed={!!checked[idx]}
+                        title={checked[idx] ? 'Remove the checked mark' : 'Mark this candidate as checked'}
+                        className={`shrink-0 inline-flex items-center gap-1 px-3 text-xs font-semibold border-l ${checked[idx] ? 'bg-green-600 text-white hover:bg-green-700' : 'text-teal-700 hover:bg-teal-50'}`}>
+                        <CheckCircle2 className="w-4 h-4" />{checked[idx] ? 'Checked' : 'Mark checked'}
+                      </button>
+                    )}
+                    </div>
 
                     {open && (
                       <div className="px-3 py-2 border-t bg-teal-50/40">
