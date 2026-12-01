@@ -201,7 +201,7 @@ async function callGeminiOnce(model, body, apiKey) {
 // of times on transient errors before moving on to the next model.
 // Returns { response, modelUsed } for the first success, or throws after
 // every model in the chain has been exhausted.
-async function fetchGeminiWithFallback(body, apiKey) {
+export async function fetchGeminiWithFallback(body, apiKey) {
   const chain = getModelChain();
   const attemptsLog = [];
 

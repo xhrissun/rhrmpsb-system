@@ -12,6 +12,7 @@ import { broadcastChatMessage, notifyMention, getIO, LIVE_ROOM, RATINGS_ROOM } f
 import { evaluateCandidateWithAI } from './lib/aiEvaluation.js';
 import { fetchDriveFile, extractDriveFileId } from './lib/googleDrive.js';
 import { redactCandidateText } from './lib/redact.js';
+import { registerCesRoutes } from './lib/cesTool.js';
 import { sendOtpEmail, sendPasswordSetupEmail, sendPasswordResetEmail, sendDeviceTrustedEmail } from './lib/email.js';
 
 // ── Two-factor / password-reset security constants ────────────────────────────
@@ -5224,6 +5225,15 @@ router.delete('/pdf-cache/competencies', authMiddleware, async (req, res) => {
     console.error('[DELETE /pdf-cache/competencies]', error);
     res.status(500).json({ message: process.env.NODE_ENV !== 'production' ? 'Server error: ' + error.message : 'Server error' });
   }
+});
+
+// ── CES Tool (Secretariat): fill the CES sheet of the position workbook from PDS/WES/Certificates/IPCR ──
+registerCesRoutes(router, {
+  authMiddleware,
+  limiter: aiEvaluateLimiter,
+  Candidate, Vacancy, SystemSettings, AiEvaluationLog,
+  fetchDriveFile, redactCandidateText,
+  AI_EVALUATION_SETTINGS_KEY
 });
 
 export default router;

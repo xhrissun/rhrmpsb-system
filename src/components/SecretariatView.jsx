@@ -11,6 +11,7 @@ import CompetencyDetailModal from './CompetencyDetailModal';
 import { extractTextClientSide } from '../utils/clientTextExtraction';
 import { markBusy, clearBusy } from '../utils/busyTracker';
 import ChatPanel from './ChatPanel';
+import CesToolPanel from './CesToolPanel';
 
 // Visual language for the four candidate statuses, shared by the Update
 // Status modal's header/border tinting and its "current status" badge.
@@ -230,6 +231,8 @@ const SecretariatView = ({ user }) => {
 
   // Position Statistics panel — fully independent from main table filters
   const [showPositionStats, setShowPositionStats] = useState(false);
+  // CES Tool — fills the CES sheet of the position workbook (AI-assisted, nothing saved)
+  const [showCesTool, setShowCesTool] = useState(false);
   const [posStatsLoading, setPosStatsLoading] = useState(false);
   const [posStatsError, setPosStatsError] = useState('');
   // Raw data fetched independently when the modal opens
@@ -2127,6 +2130,13 @@ const SecretariatView = ({ user }) => {
                 style={{ background: 'linear-gradient(135deg,#0f766e,#14b8a6)' }}>
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 8v8m-4-5v5m-4-2v2m-2 4h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
                 Position Stats
+              </button>
+
+              <button onClick={() => setShowCesTool(true)} aria-label="CES Tool"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white transition-all hover:opacity-90 active:scale-95 shrink-0"
+                style={{ background: 'linear-gradient(135deg,#1d4ed8,#3b82f6)' }}>
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+                CES Tool
               </button>
 
               <button onClick={() => setShowCBSManual(true)} aria-label="CBS Manual"
@@ -4575,6 +4585,8 @@ const SecretariatView = ({ user }) => {
         </div>
       )}
 
+
+      {showCesTool && <CesToolPanel onClose={() => setShowCesTool(false)} />}
 
       {/* Position Statistics Modal — system-wide, fully independent of main table filters */}
       {showPositionStats && (() => {

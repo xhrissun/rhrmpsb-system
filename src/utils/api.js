@@ -1014,3 +1014,49 @@ export const queueAPI = {
   remove: async (id) => (await api.delete(`/queue/${id}`)).data,
   clear: async (roomId) => (await api.delete('/queue', { params: roomId ? { roomId } : {} })).data,
 };
+// ── CES Tool (Secretariat) ────────────────────────────────────────────────────
+// Upload the position workbook -> AI reads PDS/WES/Certificates/IPCR -> review
+// -> download the filled workbook. Nothing about the uploaded file is stored on
+// the server; text extraction from the candidate documents runs in the browser
+// (same approach as the AI evaluator, see src/utils/clientTextExtraction.js).
+export const cesToolAPI = {
+  parse: async (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const response = await api.post('/ces-tool/parse', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000
+    });
+    return response.data; // { meta, candidates, dbCandidates, docFields, fileName }
+  },
+  fetchDocument: async (candidateId, docKey) => {
+    try {
+      const response = await api.get(`/ces-tool/document/${candidateId}/${docKey}`, { responseType: 'arraybuffer', timeout: 120000 });
+      const nameHeader = response.headers['x-document-name'];
+      return {
+        arrayBuffer: response.data,
+        mimeType: response.headers['content-type'] || 'application/octet-stream',
+        name: nameHeader ? decodeURIComponent(nameHeader) : ''
+      };
+    } catch (error) {
+      const raw = error.response?.data;
+      if (raw instanceof ArrayBuffer) {
+        try { error.response.data = JSON.parse(new TextDecoder().decode(raw)); } catch { /* not JSON */ }
+      }
+      throw error;
+    }
+  },
+  startExtract: async (candidateId, documents) => (await api.post('/ces-tool/extract', { candidateId, documents })).data, // { jobId }
+  extractStatus: async (jobId) => (await api.get(`/ces-tool/extract/${jobId}`)).data, // { status, result?, message? }
+  generate: async (file, model) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('model', JSON.stringify(model));
+    const response = await api.post('/ces-tool/generate', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      responseType: 'blob',
+      timeout: 120000
+    });
+    return { blob: response.data, disposition: response.headers['content-disposition'] || '' };
+  }
+};
