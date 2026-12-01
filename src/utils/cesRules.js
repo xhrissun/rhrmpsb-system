@@ -331,3 +331,133 @@ export function checkCertificate(training, certs) {
 }
 
 export const needsCertificateWarning = (t) => ['missing', 'check', 'unverifiable'].includes(t.certStatus);
+// ─── MSPP scoring (DENR Merit Selection and Promotion Plan, 2019 — Section F) ──
+// Criteria computed from CES data (max points): Education 12, Performance 30,
+// Training 8, Experience 15. Written exam, psychosocial, potential and awards
+// come from elsewhere and are NOT computed here.
+//
+// Education / training / experience only earn points IN EXCESS of the minimum
+// in the position's Qualification Standards (QS).
+
+export const MSPP_MAX = { education: 12, performance: 30, training: 8, experience: 15 };
+
+// level = how far above a bachelor's degree the attainment sits, to compare with the QS requirement.
+export const EDU_OPTIONS = [
+  { key: 'none',              label: 'No points (nothing in excess of the minimum)', pts: 0,  level: 0 },
+  { key: 'bachelor',          label: "Bachelor's degree",                              pts: 3,  level: 1 },
+  { key: 'certificate',       label: 'Certificate / Diploma course',                   pts: 5,  level: 1.5 },
+  { key: 'master_lt12',       label: "Master's — less than 12 units",                  pts: 1,  level: 1.6 },
+  { key: 'master_12',         label: "Master's — 12 to 23 units",                      pts: 3,  level: 1.6 },
+  { key: 'master_24',         label: "Master's — 24 to 35 units",                      pts: 6,  level: 1.6 },
+  { key: 'master_36',         label: "Master's — 36 units or more",                    pts: 9,  level: 1.6 },
+  { key: 'master',            label: "Master's degree (completed)",                    pts: 10, level: 2 },
+  { key: 'doctoral_lt25',     label: 'Doctoral — less than 25% of units completed',    pts: 6,  level: 2.6 },
+  { key: 'doctoral_25_75',    label: 'Doctoral — 25% to 75% of units completed',       pts: 8,  level: 2.6 },
+  { key: 'doctoral_gt75',     label: 'Doctoral — more than 75% of units completed',    pts: 10, level: 2.6 },
+  { key: 'doctoral',          label: 'Doctoral degree (completed)',                    pts: 12, level: 3 }
+];
+const EDU_BY_KEY = Object.fromEntries(EDU_OPTIONS.map(o => [o.key, o]));
+export const EDU_REQUIRED_LEVELS = [
+  { level: 0, label: 'Below bachelor (e.g. 2 years college)' },
+  { level: 1, label: "Bachelor's degree" },
+  { level: 2, label: "Master's degree" },
+  { level: 3, label: 'Doctoral degree' }
+];
+
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+// Minimums written in the workbook's QS cells (CES!M4..M7). null = could not be read -> reviewer types it.
+export function parseQsMinimums(qs = {}) {
+  const none = (s) => /\b(none|n\/a|not required|no\s+\w*\s*required)\b/i.test(s);
+  const exp = String(qs.experience || '').trim();
+  const trn = String(qs.training || '').trim();
+  const edu = String(qs.education || '').trim();
+
+  let years = null;
+  if (exp) {
+    if (none(exp)) years = 0;
+    else {
+      const y = /(\d+(?:\.\d+)?)\s*\)?\s*(?:years?|yrs?)/i.exec(exp);
+      const m = /(\d+(?:\.\d+)?)\s*\)?\s*months?/i.exec(exp);
+      if (y) years = Number(y[1]);
+      else if (m) years = round2(Number(m[1]) / 12);
+    }
+  }
+  let hours = null;
+  if (trn) {
+    if (none(trn)) hours = 0;
+    else {
+      const h = /(\d+(?:\.\d+)?)\s*\)?\s*(?:hours?|hrs?)/i.exec(trn);
+      if (h) hours = Number(h[1]);
+    }
+  }
+  const eduLevel = /doctor|ph\.?\s?d/i.test(edu) ? 3 : /master/i.test(edu) ? 2 : /bachelor/i.test(edu) ? 1 : 0;
+  return { years, hours, eduLevel };
+}
+
+// One education row ("degree" + "year graduated or no. of units") -> rubric option, or a request for input.
+function classifyEducationRow(degree, yearOrUnits) {
+  const t = upper(degree);
+  const y = String(yearOrUnits ?? '').trim();
+  const level = /DOCTOR|PH\.?\s?D\b|\bED\.?\s?D\b|\bDPA\b|\bDBA\b/.test(t) ? 'doctoral'
+    : /MASTER|\b(MA|MS|MSC|MPA|MBA|MAED|MPS|MM|MAT|MDM|MFM)\b|\bM\.\s?[AS]\./.test(t) ? 'master'
+    : /BACHELOR|\bB\.\s?S\.|\b(AB|BA|BS[A-Z]{0,6}|BEED|BSED)\b/.test(t) ? 'bachelor'
+    : /DIPLOMA|CERTIFICATE|ASSOCIATE|VOCATIONAL|TWO[- ]YEAR/.test(t) ? 'certificate'
+    : '';
+  if (!level) return { key: null, note: 'Degree level not recognized' };
+
+  const isYear = /^(19|20)\d{2}$/.test(y);
+  const text = `${t} ${upper(y)}`;
+  const unitsIn = /(\d+(?:\.\d+)?)\s*UNITS?/.exec(text);
+  const unitsNum = unitsIn ? Number(unitsIn[1]) : (!isYear && /^\d+(\.\d+)?$/.test(y) && Number(y) > 0 && Number(y) <= 250 ? Number(y) : null);
+  const partial = unitsNum != null || /\bUNITS?\b|ON-?GOING|\bCAR\b|NON-?GRAD|NOT YET GRAD|THESIS/.test(text);
+
+  if (level === 'bachelor' || level === 'certificate') return { key: partial && level === 'bachelor' ? null : level, note: partial && level === 'bachelor' ? 'Bachelor shown with units only — not counted as completed' : '' };
+  if (level === 'master') {
+    if (!partial) return { key: 'master', note: '' };
+    if (unitsNum == null) return { key: null, note: "Master's units not stated" };
+    return { key: unitsNum >= 36 ? 'master_36' : unitsNum >= 24 ? 'master_24' : unitsNum >= 12 ? 'master_12' : 'master_lt12', note: '' };
+  }
+  // doctoral
+  if (!partial) return { key: 'doctoral', note: '' };
+  return { key: null, note: 'Doctoral units: choose the % of total units completed', needsInput: true };
+}
+
+// Highest education IN EXCESS of the QS requirement. `override` (an EDU_OPTIONS key) wins when set.
+export function scoreEducation(rows = [], requiredLevel = 1, override = '') {
+  const detected = rows.map(r => ({ degree: r.degree, ...classifyEducationRow(r.degree, r.yearOrUnits) }));
+  const notes = detected.filter(d => d.note).map(d => `${d.degree}: ${d.note}`);
+  const needsInput = detected.some(d => d.needsInput);
+  let pick = EDU_BY_KEY.none;
+  for (const d of detected) {
+    const o = d.key && EDU_BY_KEY[d.key];
+    if (o && o.level > requiredLevel && o.pts > pick.pts) pick = o;
+  }
+  const chosen = override && EDU_BY_KEY[override] ? EDU_BY_KEY[override] : pick;
+  return { key: chosen.key, label: chosen.label, pts: chosen.pts, auto: !override || !EDU_BY_KEY[override], notes, needsInput };
+}
+
+// Performance rating of the last rating period -> points (blank/N/A or below 4.00 = 0).
+export function performancePoints(rating) {
+  const r = Number(rating);
+  if (!Number.isFinite(r) || r <= 0) return 0;
+  if (r >= 5) return 30;
+  if (r >= 4.76) return 15;
+  if (r >= 4.26) return 10;
+  if (r >= 4) return 5;
+  return 0;
+}
+
+// Training = (hours in excess of the minimum / 80) x 8% x 100, max 8.
+export function trainingPoints(hours, minHours = 0) {
+  const total = Number(hours) || 0, min = Number(minHours) || 0;
+  const excess = Math.max(0, total - min);
+  return { total, min, excess, pts: Math.min(MSPP_MAX.training, round2((excess / 80) * 8)) };
+}
+
+// Work experience = (years in excess of the minimum / 8) x 15% x 100, max 15.
+export function experiencePoints(years, minYears = 0) {
+  const total = Number(years) || 0, min = Number(minYears) || 0;
+  const excess = Math.max(0, round2(total - min));
+  return { total, min, excess, pts: Math.min(MSPP_MAX.experience, round2((excess / 8) * 15)) };
+}

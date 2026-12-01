@@ -61,6 +61,7 @@ const isSafeUrl = (u) => typeof u === 'string' && /^https:\/\/[^"\s]{1,500}$/.te
 const str = (v, max = 600) => (typeof v === 'string' ? v : v == null ? '' : String(v)).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, max);
 // Everything written into the CES is UPPERCASE (URLs are not touched).
 const up = (v, max) => str(v, max).toLocaleUpperCase('en-PH');
+const clampNum = (v, min, max) => (Number.isFinite(Number(v)) ? Math.min(max, Math.max(min, Math.round(Number(v) * 100) / 100)) : 0);
 const isoOrEmpty = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '');
 
 // Never trust the client's JSON: rebuild a clean model with bounded sizes.
@@ -93,7 +94,14 @@ function sanitizeModel(input) {
       })),
       // Ratings stay as strings so the exact printed decimals reach the workbook.
       performance: list(c.performance, 10).map(p => up(p, 50).trim()),
-      otherInfo: up(c.otherInfo, 300)
+      otherInfo: up(c.otherInfo, 300),
+      // MSPP points / CER inputs, computed in the browser from the reviewed data.
+      cer: c.cer && typeof c.cer === 'object' ? {
+        education: clampNum(c.cer.education, 0, 12),
+        performance: clampNum(c.cer.performance, 0, 30),
+        experience: clampNum(c.cer.experience, 0, 1000),
+        training: clampNum(c.cer.training, 0, 100000)
+      } : null
     }))
   };
 }
@@ -279,11 +287,16 @@ export function registerCesRoutes(router, deps) {
       let model;
       try { model = sanitizeModel(JSON.parse(req.body?.model || '{}')); } catch { return res.status(400).json({ message: 'Invalid review data.' }); }
 
-      const out = await buildFilledWorkbook(file.data, model);
+      const { buffer: out, cer } = await buildFilledWorkbook(file.data, model);
       const base = String(file.name || 'CES').replace(/\.xlsx$/i, '').replace(/[^\w.\- ()]/g, '_');
       res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.set('Content-Disposition', `attachment; filename="${base} - CES filled.xlsx"`);
-      res.set('Access-Control-Expose-Headers', 'Content-Disposition');
+      // Tells the browser about CER rows that could not be filled (name not found / no CER sheet).
+      const notes = [];
+      if (!cer.found) notes.push('This workbook has no CER sheet, so nothing was written to it.');
+      else if (cer.unmatched.length) notes.push(`CER rows NOT filled (name not found on the CER sheet): ${cer.unmatched.join('; ')}`);
+      if (notes.length) res.set('X-Ces-Notes', encodeURIComponent(notes.join('\n')));
+      res.set('Access-Control-Expose-Headers', 'Content-Disposition, X-Ces-Notes');
       res.send(out);
     } catch (error) {
       console.error('[POST /ces-tool/generate]', error);

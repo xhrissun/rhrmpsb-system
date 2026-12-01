@@ -1057,6 +1057,7 @@ export const cesToolAPI = {
       responseType: 'blob',
       timeout: 120000
     });
-    return { blob: response.data, disposition: response.headers['content-disposition'] || '' };
+    const notes = response.headers['x-ces-notes'];
+    return { blob: response.data, disposition: response.headers['content-disposition'] || '', notes: notes ? decodeURIComponent(notes) : '' };
   }
 };

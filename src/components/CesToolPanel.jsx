@@ -24,7 +24,8 @@ import React, { useState, useRef, useMemo, useCallback, useEffect } from 'react'
 import { Upload, FileSpreadsheet, Sparkles, ClipboardCheck, Download, X, Loader2, AlertTriangle, Plus, Trash2, ChevronDown, ChevronRight, CheckCircle2, RefreshCw, ExternalLink, History } from 'lucide-react';
 import { cesToolAPI } from '../utils/api';
 import { extractTextClientSide } from '../utils/clientTextExtraction';
-import { STATUS_OPTIONS, upper, classifyStatus, isGovernmentOffice, standardizeEligibility, ratingString, exactAverage, isIpcrEligible, resolveIpcrRatings, checkCertificate, needsCertificateWarning } from '../utils/cesRules';
+import { STATUS_OPTIONS, upper, classifyStatus, isGovernmentOffice, standardizeEligibility, ratingString, exactAverage, isIpcrEligible, resolveIpcrRatings, checkCertificate, needsCertificateWarning,
+  MSPP_MAX, EDU_OPTIONS, EDU_REQUIRED_LEVELS, parseQsMinimums, scoreEducation, performancePoints, trainingPoints, experiencePoints } from '../utils/cesRules';
 import { saveDraft, loadDraft, clearDraft, currentUserKey } from '../utils/cesDraft';
 import { withRetry, errorMessage } from '../utils/cesRetry';
 
@@ -170,7 +171,21 @@ function totalsFor(rv, cutoff) {
   return { yrs: Math.round(yrs * 100) / 100, hrs };
 }
 
-function toPayload(sc, rv) {
+// MSPP Section F points computed from the CES data (education, performance, training, experience).
+function scoresFor(rv, cutoff, basis) {
+  const tot = totalsFor(rv, cutoff);
+  const edu = scoreEducation(rv.education.filter(e => e.include && e.degree.trim()), basis.eduLevel, rv.eduPick || '');
+  const perfList = performanceFinal(rv);
+  const rating = perfList.length === 1 ? perfList[0] : exactAverage(perfList);
+  const perf = { rating, pts: rating ? performancePoints(rating) : 0, averaged: perfList.length > 1 };
+  const training = trainingPoints(tot.hrs, basis.hours ?? 0);
+  const experience = experiencePoints(tot.yrs, basis.years ?? 0);
+  const sum = Math.round((edu.pts + perf.pts + training.pts + experience.pts) * 100) / 100;
+  return { edu, perf, training, experience, sum, tot };
+}
+const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+
+function toPayload(sc, rv, cer = null) {
   const base = { number: sc.number, numUrl: sc.numUrl, name: sc.name, nameUrl: sc.nameUrl };
   if (rv.mode === 'jkt') return { ...base, mode: 'jkt' };
   if (rv.mode === 'blank') return { ...base, mode: 'blank' };
@@ -188,7 +203,8 @@ function toPayload(sc, rv) {
     trainings: sortDesc(rv.trainings.filter(t => t.include && t.title.trim()), 'from')
       .map(t => ({ title: t.title, from: t.from, to: t.to || t.from, hours: t.hours })),
     performance: performanceFinal(rv),
-    otherInfo: rv.otherInfo.trim() || 'N/A'
+    otherInfo: rv.otherInfo.trim() || 'N/A',
+    cer
   };
 }
 
@@ -287,6 +303,8 @@ export default function CesToolPanel({ onClose }) {
   const [restoredAt, setRestoredAt] = useState(null);
   const [draftWarning, setDraftWarning] = useState(false);
   const [pendingResume, setPendingResume] = useState([]);
+  const [qsOver, setQsOver] = useState({});     // reviewer's corrections to the minimums read from the workbook's QS cells
+  const [showScores, setShowScores] = useState(true);
   const [checked, setChecked] = useState({});   // idx -> true once the reviewer has checked that candidate
   const [hideChecked, setHideChecked] = useState(false);
   const [tick, setTick] = useState(0); // bumps when the refs below change, to re-save the draft
@@ -314,6 +332,7 @@ export default function CesToolPanel({ onClose }) {
       setReviews({});
       setProgress({});
       setChecked({});
+      setQsOver({});
       setOpenIdx(null);
       setRestoredAt(null);
       setFile(f);
@@ -339,6 +358,14 @@ export default function CesToolPanel({ onClose }) {
     () => (parsed ? parsed.candidates.map((_, i) => i).filter(i => cfg[i]?.handling === 'analyze' && cfg[i]?.dbId) : []),
     [parsed, cfg]
   );
+
+  // Minimums from the QS cells of the workbook (CES!M4..M7); the reviewer can correct them.
+  const basis = useMemo(() => {
+    if (!parsed) return null;
+    const d = parseQsMinimums(parsed.meta.qs);
+    const pick = (k) => (qsOver[k] !== undefined && qsOver[k] !== '' ? Number(qsOver[k]) : d[k]);
+    return { years: pick('years'), hours: pick('hours'), eduLevel: pick('eduLevel'), defaults: d };
+  }, [parsed, qsOver]);
 
   // ── step 2: analyze ──
   latestRef.current = { parsed, cfg, docKeys };
@@ -525,7 +552,7 @@ export default function CesToolPanel({ onClose }) {
         setFile(new File([d.file], d.fileName || 'CES.xlsx', { type: d.file.type }));
         setParsed(d.parsed); setCfg(d.cfg || {}); setCutoff(d.cutoff || todayISO());
         setDocKeys(new Set(d.docKeys || [])); setReviews(d.reviews || {}); setOpenIdx(d.openIdx ?? null);
-        setProgress(d.progress || {}); setChecked(d.checked || {}); setStep(d.step || 'upload');
+        setProgress(d.progress || {}); setChecked(d.checked || {}); setQsOver(d.qsOver || {}); setStep(d.step || 'upload');
         setRestoredAt(d.savedAt);
         // Continue interrupted work. In the analysis step failed ones are tried again too.
         const resume = Object.entries(d.progress || {})
@@ -546,7 +573,7 @@ export default function CesToolPanel({ onClose }) {
 
   snapshotRef.current = hydrated && parsed && file
     ? () => ({
-        file, fileName: file.name, parsed, cfg, cutoff, docKeys: [...docKeys], step, reviews, progress, openIdx, checked,
+        file, fileName: file.name, parsed, cfg, cutoff, docKeys: [...docKeys], step, reviews, progress, openIdx, checked, qsOver,
         docCache: docCacheRef.current, jobs: jobsRef.current
       })
     : null;
@@ -562,7 +589,7 @@ export default function CesToolPanel({ onClose }) {
   useEffect(() => {
     if (saveTimerRef.current) return;
     saveTimerRef.current = setTimeout(() => { saveTimerRef.current = null; flushDraft(); }, 300);
-  }, [hydrated, file, parsed, cfg, cutoff, docKeys, step, reviews, progress, openIdx, checked, tick, flushDraft]);
+  }, [hydrated, file, parsed, cfg, cutoff, docKeys, step, reviews, progress, openIdx, checked, qsOver, tick, flushDraft]);
   useEffect(() => () => { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }, []);
 
   useEffect(() => {
@@ -579,7 +606,7 @@ export default function CesToolPanel({ onClose }) {
     clearDraft(userKey);
     docCacheRef.current = {};
     jobsRef.current = {};
-    setParsed(null); setFile(null); setCfg({}); setReviews({}); setProgress({}); setChecked({}); setHideChecked(false);
+    setParsed(null); setFile(null); setCfg({}); setReviews({}); setProgress({}); setChecked({}); setQsOver({}); setHideChecked(false);
     setOpenIdx(null); setStep('upload'); setError(''); setRestoredAt(null); setCutoff(todayISO());
   };
   const discard = () => { if (window.confirm('Discard this CES draft, including all your review edits?')) reset(); };
@@ -640,6 +667,7 @@ export default function CesToolPanel({ onClose }) {
     const names = (list) => list.map(i => parsed.candidates[i].name).join('\n');
     const noStatus = parsed.candidates.map((_, i) => i).filter(i => reviews[i] && missingStatus(reviews[i]));
     const noRating = parsed.candidates.map((_, i) => i).filter(i => reviews[i] && ipcrUnapplied(reviews[i]));
+    const noEduPick = basis ? parsed.candidates.map((_, i) => i).filter(i => reviews[i]?.mode === 'filled' && !reviews[i].eduPick && scoresFor(reviews[i], cutoff, basis).edu.needsInput) : [];
     const certLines = parsed.candidates.map((c, i) => {
       const n = reviews[i] ? certificateProblems(reviews[i]).length : 0;
       return n ? `${c.name}: ${n}` : '';
@@ -648,6 +676,7 @@ export default function CesToolPanel({ onClose }) {
       certLines.length ? `PDS trainings INCLUDED without a confirmed certificate:\n${certLines.join('\n')}` : '',
       noRating.length ? `No IPCR rating is applied (check the IPCR and tick the Final Average Rating) for:\n${names(noRating)}` : '',
       unfinished.length ? `AI analysis is NOT finished for:\n${names(unfinished)}` : '',
+      noEduPick.length ? `Education points need your choice (partial doctoral units — set it in the MSPP score preview) for:\n${names(noEduPick)}` : '',
       noStatus.length ? `Work experience STATUS is still blank for:\n${names(noStatus)}` : ''
     ].filter(Boolean);
     if (warnings.length && !window.confirm(`${warnings.join('\n\n')}\n\nDownload anyway?`)) return;
@@ -656,15 +685,22 @@ export default function CesToolPanel({ onClose }) {
     try {
       const model = {
         cutoffDate: cutoff,
-        candidates: parsed.candidates.map((sc, i) => toPayload(sc, reviews[i] || emptyReview('blank')))
+        candidates: parsed.candidates.map((sc, i) => {
+          const rv = reviews[i] || emptyReview('blank');
+          if (rv.mode !== 'filled') return toPayload(sc, rv);
+          // CER sheet: education + performance points, experience / training in excess of the QS minimum.
+          const sco = scoresFor(rv, cutoff, basis);
+          return toPayload(sc, rv, { education: sco.edu.pts, performance: sco.perf.pts, experience: sco.experience.excess, training: sco.training.excess });
+        })
       };
-      const { blob, disposition } = await withRetry(() => cesToolAPI.generate(file, model));
+      const { blob, disposition, notes } = await withRetry(() => cesToolAPI.generate(file, model));
       const m = /filename="?([^";]+)"?/.exec(disposition);
       const name = m ? m[1] : 'CES filled.xlsx';
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
+      if (notes) window.alert(notes);
     } catch (e) {
       let msg = e.message;
       if (e.response?.data instanceof Blob) { try { msg = JSON.parse(await e.response.data.text()).message || msg; } catch { /* ignore */ } }
@@ -889,6 +925,92 @@ export default function CesToolPanel({ onClose }) {
               <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs px-3 py-2 mb-3">
                 Everything the AI found is listed below. <b>Untick</b> what should not appear in the CES, edit any value, or add rows. Dates are shown exactly as read; empty dates need your input. The AI can make mistakes — compare against the actual documents.
               </div>
+              {basis && (
+                <div className="border border-teal-200 rounded-xl mb-3 overflow-hidden">
+                  <button onClick={() => setShowScores(v => !v)} className="w-full flex items-center justify-between px-3 py-2 bg-teal-50 text-left text-sm font-bold text-teal-900">
+                    <span className="flex items-center gap-2">{showScores ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}MSPP score preview — Education, Performance, Training, Experience</span>
+                    <span className="text-[11px] font-normal text-teal-700">DENR MSPP 2019, Section F · max {MSPP_MAX.education + MSPP_MAX.performance + MSPP_MAX.training + MSPP_MAX.experience} of 100</span>
+                  </button>
+                  {showScores && (
+                    <div className="p-3">
+                      <div className="grid sm:grid-cols-3 gap-3 mb-2">
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-600 mb-0.5">Minimum education (QS)</label>
+                          <select className={inputCls} value={basis.eduLevel} onChange={e => setQsOver(o => ({ ...o, eduLevel: e.target.value }))}>
+                            {EDU_REQUIRED_LEVELS.map(l => <option key={l.level} value={l.level}>{l.label}</option>)}
+                          </select>
+                          <div className="text-[10px] text-gray-500 mt-0.5 normal-case">Workbook QS: {parsed.meta.qs?.education || '—'}</div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-600 mb-0.5">Minimum experience (years)</label>
+                          <input type="number" min="0" step="0.25" className={inputCls} value={qsOver.years ?? (basis.defaults.years ?? '')} placeholder="type the QS minimum" onChange={e => setQsOver(o => ({ ...o, years: e.target.value }))} />
+                          <div className="text-[10px] text-gray-500 mt-0.5 normal-case">Workbook QS: {parsed.meta.qs?.experience || '—'}{basis.defaults.years == null && qsOver.years === undefined ? ' — not detected, assuming 0' : ''}</div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-600 mb-0.5">Minimum training (hours)</label>
+                          <input type="number" min="0" step="1" className={inputCls} value={qsOver.hours ?? (basis.defaults.hours ?? '')} placeholder="type the QS minimum" onChange={e => setQsOver(o => ({ ...o, hours: e.target.value }))} />
+                          <div className="text-[10px] text-gray-500 mt-0.5 normal-case">Workbook QS: {parsed.meta.qs?.training || '—'}{basis.defaults.hours == null && qsOver.hours === undefined ? ' — not detected, assuming 0' : ''}</div>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-[11px] border">
+                          <thead className="bg-gray-50 text-gray-600">
+                            <tr>
+                              <th className="p-1.5 text-left">Candidate</th>
+                              <th className="p-1.5 text-left">Education <span className="font-normal">(/{MSPP_MAX.education})</span></th>
+                              <th className="p-1.5 text-left">Performance <span className="font-normal">(/{MSPP_MAX.performance})</span></th>
+                              <th className="p-1.5 text-left">Training <span className="font-normal">(/{MSPP_MAX.training})</span></th>
+                              <th className="p-1.5 text-left">Experience <span className="font-normal">(/{MSPP_MAX.experience})</span></th>
+                              <th className="p-1.5 text-right">Subtotal <span className="font-normal">(/65)</span></th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {parsed.candidates.map((sc, idx) => {
+                              const rv = reviews[idx];
+                              if (!rv || rv.mode !== 'filled') return null;
+                              if (['queued', 'working'].includes(progress[idx]?.state)) return (
+                                <tr key={idx} className="border-t"><td className="p-1.5 font-medium">{sc.number}. {sc.name}</td><td colSpan={5} className="p-1.5 text-gray-500">Waiting for AI…</td></tr>
+                              );
+                              const sco = scoresFor(rv, cutoff, basis);
+                              return (
+                                <tr key={idx} className="border-t align-top">
+                                  <td className="p-1.5 font-medium">{sc.number}. {sc.name}</td>
+                                  <td className="p-1.5 min-w-[13rem]">
+                                    <select className={inputCls} value={rv.eduPick || ''} onChange={e => upd(idx, r => ({ ...r, eduPick: e.target.value }))} aria-label="Education points">
+                                      <option value="">Auto: {sco.edu.auto ? sco.edu.label : EDU_OPTIONS.find(o => o.key === 'none').label}</option>
+                                      {EDU_OPTIONS.map(o => <option key={o.key} value={o.key}>{o.label} — {o.pts}</option>)}
+                                    </select>
+                                    <div className="mt-0.5 font-bold text-teal-800">{fmt(sco.edu.pts)} pts{!sco.edu.auto && <span className="font-normal text-gray-500"> (set by you)</span>}</div>
+                                    {sco.edu.auto && sco.edu.notes.map((n, i) => <div key={i} className="text-amber-700 normal-case">{n}</div>)}
+                                  </td>
+                                  <td className="p-1.5">
+                                    {sco.perf.rating ? <>Rating {sco.perf.rating}{sco.perf.averaged ? ' (average)' : ''}</> : <span className="text-gray-500">N/A</span>}
+                                    <div className="mt-0.5 font-bold text-teal-800">{fmt(sco.perf.pts)} pts</div>
+                                  </td>
+                                  <td className="p-1.5">
+                                    {fmt(sco.training.total)} hrs − {fmt(sco.training.min)} min = {fmt(sco.training.excess)} excess
+                                    <div className="text-gray-500">({fmt(sco.training.excess)} ÷ 80) × 8 · CER col. R = {fmt(sco.training.excess)}</div>
+                                    <div className="mt-0.5 font-bold text-teal-800">{fmt(sco.training.pts)} pts</div>
+                                  </td>
+                                  <td className="p-1.5">
+                                    {fmt(sco.experience.total)} yrs − {fmt(sco.experience.min)} min = {fmt(sco.experience.excess)} excess
+                                    <div className="text-gray-500">({fmt(sco.experience.excess)} ÷ 8) × 15 · CER col. Q = {fmt(sco.experience.excess)}</div>
+                                    <div className="mt-0.5 font-bold text-teal-800">{fmt(sco.experience.pts)} pts</div>
+                                  </td>
+                                  <td className="p-1.5 text-right text-sm font-bold text-gray-900">{fmt(sco.sum)}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      <p className="text-[10px] text-gray-500 mt-2 normal-case">
+                        Education, training and experience earn points only <b>in excess of the QS minimum</b>. Performance: 5.00 = 30 · 4.76–4.99 = 15 · 4.26–4.75 = 10 · 4.00–4.25 = 5 · no IPCR rating (N/A) or below 4.00 = 0. Training is capped at 8 and experience at 15. Written exam, psychosocial, potential and awards are not part of this preview. The download fills the <b>CER</b> sheet: D present position, E education, F performance, Q experience and R training (both in excess of the QS minimum, which the sheet's own formulas turn into points). Check the education points: they depend on how the degree and units were written in the PDS.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-3 mb-3 text-xs">
                 <span className="font-semibold text-gray-700">{checkedCount} of {parsed.candidates.length} checked</span>
                 <label className="inline-flex items-center gap-1 text-gray-700">
@@ -1094,7 +1216,7 @@ export default function CesToolPanel({ onClose }) {
                         <div className="flex items-center justify-end gap-3 text-xs mt-1">
                           <label className="inline-flex items-center gap-1"><input type="radio" className="accent-teal-600" checked={rv.perfMode === 'average'} onChange={() => upd(idx, r => ({ ...r, perfMode: 'average' }))} />Average of ticked</label>
                           <label className="inline-flex items-center gap-1"><input type="radio" className="accent-teal-600" checked={rv.perfMode === 'each'} onChange={() => upd(idx, r => ({ ...r, perfMode: 'each' }))} />List each</label>
-                          <span className="font-semibold text-gray-700">Sheet will show: {performanceFinal(rv).join(', ') || '—'}</span>
+                          <span className="font-semibold text-gray-700">Sheet will show: {performanceFinal(rv).join(', ') || 'N/A'}</span>
                         </div>
 
                         <SectionTitle>Other info</SectionTitle>

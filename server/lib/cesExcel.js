@@ -30,6 +30,8 @@
 import ExcelJS from 'exceljs';
 
 export const CES_SHEET = 'CES';
+export const CER_SHEET = 'CER';
+const CER_FIRST_ROW = 14; // CER candidate rows start here: B No., C Name, D Present position, E Education, F Performance, ... Q Experience, R Training
 const FIRST_DATA_ROW = 13;
 const LAST_COL = 17; // Q
 const GAP_ROWS_BEFORE_FOOTER = 2;
@@ -255,6 +257,47 @@ function snapRowStyles(ws, row) {
 
 const SHEET_REF_RE = /^'?CES'?!/i;
 
+const normName = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+const nameKey = (s) => normName(s).split(' ').filter(Boolean).sort().join(' ');
+
+// CER sheet ("Comprehensive Evaluation Results"): one row per candidate, found by NAME (never by position).
+//   D  present position
+//   E  education points (MSPP, max 12)        F  performance points (max 30)
+//   Q  experience, in years in excess of the QS minimum   -> G = (Q/8) x 15, capped at 15
+//   R  training, in hours in excess of the QS minimum     -> H = (R/80) x 8, capped at 8
+// Everything else on the sheet (JKT, interview scores, formulas, JKT-absent rows) is left alone.
+function writeCerSheet(wb, model) {
+  const cer = wb.getWorksheet(CER_SHEET);
+  if (!cer) return { found: false, written: 0, unmatched: [] };
+
+  const rows = [];
+  for (let r = CER_FIRST_ROW; r <= cer.rowCount; r++) {
+    const num = cellText(cer.getCell(r, 2)), name = cellText(cer.getCell(r, 3));
+    if (!num && !name) break; // first blank row ends the candidate list
+    rows.push({ r, exact: normName(name), key: nameKey(name), used: false });
+  }
+
+  let written = 0;
+  const unmatched = [];
+  for (const cand of model.candidates || []) {
+    if (cand.mode !== 'filled' || !cand.cer) continue;
+    const exact = normName(cand.name), key = nameKey(cand.name);
+    const hit = rows.find(x => !x.used && x.exact === exact) || rows.find(x => !x.used && x.key === key);
+    if (!hit) { unmatched.push(cand.name); continue; }
+    hit.used = true;
+    const pos = composePositionString(cand.presentPosition);
+    if (pos) cer.getCell(hit.r, 4).value = pos;
+    cer.getCell(hit.r, 5).value = cand.cer.education;
+    cer.getCell(hit.r, 6).value = cand.cer.performance;
+    cer.getCell(hit.r, 17).value = cand.cer.experience;
+    cer.getCell(hit.r, 18).value = cand.cer.training;
+    written++;
+  }
+  // The G/H/L formulas on the CER sheet depend on what was just written.
+  wb.calcProperties = { ...(wb.calcProperties || {}), fullCalcOnLoad: true };
+  return { found: true, written, unmatched };
+}
+
 export async function buildFilledWorkbook(templateBuffer, model) {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(templateBuffer);
@@ -418,6 +461,9 @@ export async function buildFilledWorkbook(templateBuffer, model) {
       }
     });
 
+    // No IPCR rating applied -> the performance column reads N/A.
+    if (!(cand.performance || []).some(x => String(x).trim() !== '')) ws.getCell(blockFirst, 16).value = 'N/A';
+
     ws.getCell(blockFirst, 17).value = cand.otherInfo || 'N/A';
     heightTexts[0].push([17, cand.otherInfo || 'N/A']);
 
@@ -471,6 +517,8 @@ export async function buildFilledWorkbook(templateBuffer, model) {
   }
   ws.rowBreaks = [];
 
+  const cerResult = writeCerSheet(wb, model);
+
   const out = await wb.xlsx.writeBuffer();
-  return Buffer.from(out);
+  return { buffer: Buffer.from(out), cer: cerResult };
 }
