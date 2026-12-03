@@ -13,6 +13,7 @@ import { evaluateCandidateWithAI } from './lib/aiEvaluation.js';
 import { fetchDriveFile, extractDriveFileId } from './lib/googleDrive.js';
 import { redactCandidateText } from './lib/redact.js';
 import { registerCesRoutes } from './lib/cesTool.js';
+import { registerAdvanceListRoutes } from './lib/advanceList.js';
 import { sendOtpEmail, sendPasswordSetupEmail, sendPasswordResetEmail, sendDeviceTrustedEmail } from './lib/email.js';
 
 // ── Two-factor / password-reset security constants ────────────────────────────
@@ -5225,6 +5226,15 @@ router.delete('/pdf-cache/competencies', authMiddleware, async (req, res) => {
     console.error('[DELETE /pdf-cache/competencies]', error);
     res.status(500).json({ message: process.env.NODE_ENV !== 'production' ? 'Server error: ' + error.message : 'Server error' });
   }
+});
+
+// ── Advance List Tool (Secretariat): fill blank present positions ──
+registerAdvanceListRoutes(router, {
+  authMiddleware,
+  limiter: aiEvaluateLimiter,
+  Candidate, SystemSettings, AiEvaluationLog,
+  redactCandidateText,
+  AI_EVALUATION_SETTINGS_KEY
 });
 
 // ── CES Tool (Secretariat): fill the CES sheet of the position workbook from PDS/WES/Certificates/IPCR ──

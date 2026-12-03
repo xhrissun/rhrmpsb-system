@@ -1061,3 +1061,18 @@ export const cesToolAPI = {
     return { blob: response.data, disposition: response.headers['content-disposition'] || '', notes: notes ? decodeURIComponent(notes) : '' };
   }
 };
+
+// ── Advance List Tool (Secretariat) ───────────────────────────────────────────
+const advanceListForm = (file, extra = {}) => {
+  const fd = new FormData();
+  fd.append('file', file);
+  Object.entries(extra).forEach(([k, v]) => fd.append(k, v));
+  return fd;
+};
+export const advanceListAPI = {
+  parse: async (file) => (await api.post('/advance-list/parse', advanceListForm(file), { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000 })).data,
+  extract: async (candidateId, documents) => (await api.post('/advance-list/extract', { candidateId, documents }, { timeout: 180000 })).data,
+  generate: async (file, values) => (await api.post('/advance-list/generate', advanceListForm(file, { values: JSON.stringify(values) }), {
+    headers: { 'Content-Type': 'multipart/form-data' }, responseType: 'blob', timeout: 120000
+  })).data
+};
